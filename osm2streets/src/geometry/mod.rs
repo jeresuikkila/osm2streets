@@ -179,7 +179,7 @@ fn polygon_from_corners(
     for id in sorted_road_ids {
         sorted_roads.push(roads[id].to_road());
     }
-    let mut edges = RoadEdge::calculate(sorted_roads.iter().collect(), i);
+    let mut edges = RoadEdge::try_calculate(sorted_roads.iter().collect(), i)?;
     edges.push(edges[0].clone());
 
     // Form the intersection polygon by using the endpoints of each road edge.

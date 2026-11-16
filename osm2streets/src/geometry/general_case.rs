@@ -31,7 +31,7 @@ pub fn trim_to_corners(
     }
 
     // Look at every adjacent pair of edges
-    let mut edges = RoadEdge::calculate(sorted_roads.iter().collect(), results.intersection_id);
+    let mut edges = RoadEdge::try_calculate(sorted_roads.iter().collect(), results.intersection_id)?;
     edges.push(edges[0].clone());
 
     for pair in edges.windows(2) {
