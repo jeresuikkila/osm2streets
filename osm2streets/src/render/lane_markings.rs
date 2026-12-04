@@ -1,6 +1,6 @@
 use anyhow::Result;
 use geojson::Feature;
-use geom::{ArrowCap, Distance, Line, PolyLine, Polygon};
+use geom::{Angle, ArrowCap, Distance, Line, Pt2D, PolyLine, Polygon, Ring};
 
 use super::{serialize_features, Filter};
 use crate::{
@@ -50,6 +50,12 @@ pub struct ArrowStyle {
     pub length: f64,
     /// A filled arrow, or (classic) its outline.
     pub solid: bool,
+    /// `StopLine` arrows drawn as painted (a narrow stem, a long head, turns bending round on a curve, as the US
+    /// MUTCD and most road authorities draw them): the stem's width; 0 for osm2streets' classic shape.
+    pub stem_width: f64,
+    /// The painted arrow's head: its width and length.
+    pub head_width: f64,
+    pub head_length: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +90,9 @@ impl Default for MarkingStyle {
                 ends: 5.0,
                 length: 1.75,
                 solid: false,
+                stem_width: 0.0,
+                head_width: 0.0,
+                head_length: 0.0,
             },
             stop_line_width: 0.5,
         }
@@ -342,6 +351,22 @@ fn draw_arrows(
                 return out;
             };
             let base = tip.project_away(len, angle.opposite());
+            if style.stem_width > 0.0 {
+                for turn in lane.allowed_turns.iter() {
+                    let degs = match turn {
+                        TurnDirection::Through => 0.0,
+                        TurnDirection::Left | TurnDirection::SharpLeft => -90.0,
+                        TurnDirection::Right | TurnDirection::SharpRight => 90.0,
+                        TurnDirection::SlightLeft | TurnDirection::MergeLeft => -45.0,
+                        TurnDirection::SlightRight | TurnDirection::MergeRight => 45.0,
+                        TurnDirection::Reverse => -180.0,
+                    };
+                    for p in painted_arrow(base, angle, style, degs) {
+                        out.push(p.to_geojson(gps));
+                    }
+                }
+                return out;
+            }
             let thickness = Distance::meters((lane.width.inner_meters() * 0.08).clamp(0.2, 0.35));
             let knee = tip.project_away(len * 0.45, angle.opposite());
             for turn in lane.allowed_turns.iter() {
@@ -367,6 +392,55 @@ fn draw_arrows(
                 }
             }
         }
+    }
+    out
+}
+
+/// A painted arrow from `base` pointing `angle`, `style.length` long, turning `degs` (negative: left): a straight stem,
+/// for a turn bent round on a curve, then the head. The stem and the head as two polygons.
+fn painted_arrow(base: Pt2D, angle: Angle, style: &ArrowStyle, degs: f64) -> Vec<Polygon> {
+    let (len, stem, hw, hl) = (style.length, style.stem_width, style.head_width, style.head_length);
+    let mut pts = vec![base];
+    let mut dir = angle;
+    let mut p;
+    if degs == 0.0 {
+        p = base.project_away(Distance::meters((len - hl).max(stem)), dir);
+        pts.push(p);
+    } else {
+        // the stem runs half the length, bends round a curve as wide as the head, then the head points the new way
+        p = base.project_away(Distance::meters(len * 0.5), dir);
+        pts.push(p);
+        let r = hw * 0.9;
+        let steps = ((degs.abs() / 15.0).ceil() as usize).max(2);
+        let seg = r * degs.abs().to_radians() / steps as f64;
+        for _ in 0..steps {
+            let half = dir.rotate_degs(degs / steps as f64 / 2.0);
+            p = p.project_away(Distance::meters(seg), half);
+            dir = dir.rotate_degs(degs / steps as f64);
+            pts.push(p);
+        }
+        p = p.project_away(Distance::meters(stem), dir);
+        pts.push(p);
+    }
+    let mut out = Vec::new();
+    // the stem: each point pushed out to both sides square to the way the stem runs there
+    let side = |i: usize, sign: f64| {
+        let a = if i == 0 { pts[0].angle_to(pts[1]) } else if i == pts.len() - 1 { pts[i - 1].angle_to(pts[i]) } else {
+            let (a, b) = (pts[i - 1].angle_to(pts[i]), pts[i].angle_to(pts[i + 1]));
+            a.rotate_degs(a.simple_shortest_rotation_towards(b) / 2.0)
+        };
+        pts[i].project_away(Distance::meters(stem / 2.0), a.rotate_degs(90.0 * sign))
+    };
+    let mut ring: Vec<Pt2D> = (0..pts.len()).map(|i| side(i, -1.0)).collect();
+    ring.extend((0..pts.len()).rev().map(|i| side(i, 1.0)));
+    ring.push(ring[0]);
+    if let Ok(r) = Ring::new(ring) {
+        out.push(r.into_polygon());
+    }
+    let tip = p.project_away(Distance::meters(hl), dir);
+    let wing = |s: f64| p.project_away(Distance::meters(hw / 2.0), dir.rotate_degs(90.0 * s));
+    if let Ok(r) = Ring::new(vec![wing(-1.0), tip, wing(1.0), wing(-1.0)]) {
+        out.push(r.into_polygon());
     }
     out
 }
