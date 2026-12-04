@@ -410,7 +410,7 @@ fn painted_arrow(base: Pt2D, angle: Angle, style: &ArrowStyle, degs: f64) -> Vec
         // the stem runs half the length, bends round a curve as wide as the head, then the head points the new way
         p = base.project_away(Distance::meters(len * 0.5), dir);
         pts.push(p);
-        let r = hw * 0.9;
+        let r = hw * 0.5;
         let steps = ((degs.abs() / 15.0).ceil() as usize).max(2);
         let seg = r * degs.abs().to_radians() / steps as f64;
         for _ in 0..steps {
