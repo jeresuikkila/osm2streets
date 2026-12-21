@@ -372,16 +372,44 @@ fn draw_arrows(
             };
             let base = tip.project_away(len, angle.opposite());
             if style.stem_width > 0.0 {
-                for turn in lane.allowed_turns.iter() {
-                    let degs = match turn {
+                let mut turns: Vec<f64> = lane
+                    .allowed_turns
+                    .iter()
+                    .map(|turn| match turn {
                         TurnDirection::Through => 0.0,
                         TurnDirection::Left | TurnDirection::SharpLeft => -90.0,
                         TurnDirection::Right | TurnDirection::SharpRight => 90.0,
                         TurnDirection::SlightLeft | TurnDirection::MergeLeft => -45.0,
                         TurnDirection::SlightRight | TurnDirection::MergeRight => 45.0,
                         TurnDirection::Reverse => -180.0,
-                    };
-                    for p in painted_arrow(base, angle, style, degs) {
+                    })
+                    .collect();
+                // through first: it draws the stem the turns branch off
+                turns.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+                turns.dedup();
+                // one arrow with a head per turn, kept inside the lane: the heads that reach sideways shrink to fit
+                // and the stem moves over so the whole arrow sits in the middle of the lane
+                let (mut left, mut right) = (0.0f64, 0.0f64);
+                for &degs in &turns {
+                    let reach = arm_reach(degs, style);
+                    if degs < 0.0 {
+                        left = left.max(reach);
+                    } else if degs > 0.0 {
+                        right = right.max(reach);
+                    } else {
+                        left = left.max(style.head_width / 2.0);
+                        right = right.max(style.head_width / 2.0);
+                    }
+                }
+                let room = (lane.width.inner_meters() - 0.4).max(0.5);
+                let scale = (room / (left + right)).min(1.0);
+                let shift = (left - right) / 2.0 * scale;
+                let base = base.project_away(
+                    Distance::meters(shift.abs()),
+                    angle.rotate_degs(90.0 * shift.signum()),
+                );
+                for (i, &degs) in turns.iter().enumerate() {
+                    for p in painted_arrow(base, angle, style, degs, scale, i > 0) {
                         out.push(p.to_geojson(gps));
                     }
                 }
@@ -416,14 +444,35 @@ fn draw_arrows(
     out
 }
 
+/// How far a painted arrow's head for a turn of `degs` reaches sideways from the stem's middle (metres, at full size).
+fn arm_reach(degs: f64, style: &ArrowStyle) -> f64 {
+    let (stem, hw, hl) = (style.stem_width, style.head_width, style.head_length);
+    let r = hw * 0.5;
+    let d = degs.abs().min(180.0).to_radians();
+    if degs.abs() > 90.0 {
+        // a U-turn's head comes back beside the stem
+        return 2.0 * r + hw / 2.0;
+    }
+    r * (1.0 - d.cos()) + (stem + hl) * d.sin() + hw / 2.0 * d.cos()
+}
+
 /// A painted arrow from `base` pointing `angle`, `style.length` long, turning `degs` (negative: left): a straight stem,
-/// for a turn bent round on a curve, then the head. The stem and the head as two polygons.
-fn painted_arrow(base: Pt2D, angle: Angle, style: &ArrowStyle, degs: f64) -> Vec<Polygon> {
+/// for a turn bent round on a curve, then the head. The stem and the head as two polygons. `scale` shrinks what
+/// reaches sideways (the curve, the head) to fit the lane; `branch`: the stem's first half is drawn already (by the
+/// through arrow or another turn of the same arrow), so this turn starts where it bends.
+fn painted_arrow(
+    base: Pt2D,
+    angle: Angle,
+    style: &ArrowStyle,
+    degs: f64,
+    scale: f64,
+    branch: bool,
+) -> Vec<Polygon> {
     let (len, stem, hw, hl) = (
         style.length,
         style.stem_width,
-        style.head_width,
-        style.head_length,
+        style.head_width * scale,
+        style.head_length * scale,
     );
     let mut pts = vec![base];
     let mut dir = angle;
@@ -434,6 +483,10 @@ fn painted_arrow(base: Pt2D, angle: Angle, style: &ArrowStyle, degs: f64) -> Vec
     } else {
         // the stem runs half the length, bends round a curve as wide as the head, then the head points the new way
         p = base.project_away(Distance::meters(len * 0.5), dir);
+        if branch {
+            // from a little before the bend, so the arm joins the stem without a seam
+            pts = vec![base.project_away(Distance::meters(len * 0.5 - stem), dir)];
+        }
         pts.push(p);
         let r = hw * 0.5;
         let steps = ((degs.abs() / 15.0).ceil() as usize).max(2);
