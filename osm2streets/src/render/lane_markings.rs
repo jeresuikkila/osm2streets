@@ -1,6 +1,6 @@
 use anyhow::Result;
 use geojson::Feature;
-use geom::{Angle, ArrowCap, Distance, Line, Pt2D, PolyLine, Polygon, Ring};
+use geom::{Angle, ArrowCap, Distance, Line, PolyLine, Polygon, Pt2D, Ring};
 
 use super::{serialize_features, Filter};
 use crate::{
@@ -156,13 +156,33 @@ impl StreetNetwork {
             let mut lane_centers = road.get_lane_center_lines();
 
             for (idx, pair) in road.lane_specs_ltr.windows(2).enumerate() {
-                // Generate a "center line" between lanes of different directions
+                // Generate a "center line" between traffic lanes of different directions. A parking lane, a
+                // buffer or a footway beside traffic going the other way (the left kerb of a one-way street, a
+                // contraflow cycle track behind a kerb) has none: no road paints a centre line there.
                 if pair[0].dir != pair[1].dir {
+                    let traffic = |lt: LaneType| {
+                        matches!(
+                            lt,
+                            LaneType::Driving
+                                | LaneType::Bus
+                                | LaneType::Biking
+                                | LaneType::SharedLeftTurn
+                        )
+                    };
+                    if !(traffic(pair[0].lt) && traffic(pair[1].lt)) {
+                        continue;
+                    }
                     let between = lane_centers[idx].shift_right(pair[0].width / 2.0)?;
+                    // a two-way cycle track's centre line is broken, like a lane line
+                    let line = if pair[0].lt == LaneType::Biking && pair[1].lt == LaneType::Biking {
+                        &style.lane_separator
+                    } else {
+                        &style.centre_line
+                    };
                     // TODO Ideally we would return a full LineString, and the caller would choose
                     // how to style these as thickened dashed lines.
                     // TODO We could also at least return a MultiPolygon here
-                    for poly in style.centre_line.draw(&between)? {
+                    for poly in line.draw(&between)? {
                         let mut f = Feature::from(poly.to_geojson(gps_bounds));
                         f.set_property("type", "center line");
                         f.set_property("layer", road.layer);
@@ -399,7 +419,12 @@ fn draw_arrows(
 /// A painted arrow from `base` pointing `angle`, `style.length` long, turning `degs` (negative: left): a straight stem,
 /// for a turn bent round on a curve, then the head. The stem and the head as two polygons.
 fn painted_arrow(base: Pt2D, angle: Angle, style: &ArrowStyle, degs: f64) -> Vec<Polygon> {
-    let (len, stem, hw, hl) = (style.length, style.stem_width, style.head_width, style.head_length);
+    let (len, stem, hw, hl) = (
+        style.length,
+        style.stem_width,
+        style.head_width,
+        style.head_length,
+    );
     let mut pts = vec![base];
     let mut dir = angle;
     let mut p;
@@ -425,7 +450,11 @@ fn painted_arrow(base: Pt2D, angle: Angle, style: &ArrowStyle, degs: f64) -> Vec
     let mut out = Vec::new();
     // the stem: each point pushed out to both sides square to the way the stem runs there
     let side = |i: usize, sign: f64| {
-        let a = if i == 0 { pts[0].angle_to(pts[1]) } else if i == pts.len() - 1 { pts[i - 1].angle_to(pts[i]) } else {
+        let a = if i == 0 {
+            pts[0].angle_to(pts[1])
+        } else if i == pts.len() - 1 {
+            pts[i - 1].angle_to(pts[i])
+        } else {
             let (a, b) = (pts[i - 1].angle_to(pts[i]), pts[i].angle_to(pts[i + 1]));
             a.rotate_degs(a.simple_shortest_rotation_towards(b) / 2.0)
         };
