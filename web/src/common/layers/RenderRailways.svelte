@@ -1,13 +1,23 @@
 <script lang="ts">
   import { layerId } from "../utils";
   import { emptyGeojson, constructMatchExpression } from "svelte-utils";
-  import { FillLayer, GeoJSON } from "svelte-maplibre";
+  import { FillExtrusionLayer, FillLayer, GeoJSON } from "svelte-maplibre";
   import LayerControls from "../LayerControls.svelte";
   import { network } from "../store";
 
-  type RailwayLod = "Low" | "Medium" | "High";
+  type RailwayStyle = "Realistic" | "Cartographic" | "TransitMap";
+  type CartographicPattern = "AlternatingDash" | "CrossTicks";
+  type RailwayLod = "Low" | "Medium" | "High" | "CloseUp3D";
+  type StylePreset =
+    | "realistic"
+    | "cartographic_dash"
+    | "cartographic_ticks"
+    | "transit_map"
+    | "world_3d";
 
   interface RailwayRenderOptions {
+    style: RailwayStyle;
+    cartographic_pattern: CartographicPattern;
     lod: RailwayLod;
     include_trams: boolean;
     include_light_rail: boolean;
@@ -25,13 +35,31 @@
     draw_intersection_tracks: boolean;
     draw_level_crossing_decks: boolean;
     draw_buffer_stops: boolean;
+    emit_3d_attributes: boolean;
+    draw_ballast_shoulders: boolean;
+    draw_rail_foot: boolean;
+    draw_fasteners: boolean;
+    draw_tram_aprons: boolean;
+    draw_switch_details: boolean;
+    draw_catenary: boolean;
+    draw_bridge_parapets: boolean;
+    draw_crossing_posts: boolean;
     batch_multi_polygons: boolean;
     simplify_tolerance_meters: number;
     sleeper_spacing_meters: number;
   }
 
-  function defaultsForLod(lod: RailwayLod): RailwayRenderOptions {
+  function defaultsForStyleAndLod(
+    style: RailwayStyle,
+    pattern: CartographicPattern,
+    lod: RailwayLod,
+  ): RailwayRenderOptions {
+    const isRealistic = style === "Realistic";
+    const isHighOr3D = lod === "High" || lod === "CloseUp3D";
+    const is3D = lod === "CloseUp3D";
     return {
+      style,
+      cartographic_pattern: pattern,
       lod,
       include_trams: true,
       include_light_rail: true,
@@ -40,27 +68,84 @@
       include_other_railways: true,
       include_tunnels: false,
       include_embedded_on_roads: true,
-      draw_track_bed: true,
+      draw_track_bed: isRealistic,
       draw_embedded_track_bed: false,
-      draw_sleepers: lod !== "Low",
+      draw_sleepers: isRealistic && lod !== "Low",
       draw_rails: true,
-      draw_tram_grooves: lod === "High",
-      draw_electrification: lod === "High",
+      draw_tram_grooves: isRealistic && isHighOr3D,
+      draw_electrification: isRealistic && isHighOr3D,
       draw_intersection_tracks: true,
-      draw_level_crossing_decks: lod === "High",
-      draw_buffer_stops: lod === "High",
+      draw_level_crossing_decks: isRealistic && isHighOr3D,
+      draw_buffer_stops: isRealistic && isHighOr3D,
+      emit_3d_attributes: is3D,
+      draw_ballast_shoulders: isRealistic && is3D,
+      draw_rail_foot: isRealistic && is3D,
+      draw_fasteners: isRealistic && is3D,
+      draw_tram_aprons: isRealistic && is3D,
+      draw_switch_details: isRealistic && is3D,
+      draw_catenary: isRealistic && is3D,
+      draw_bridge_parapets: isRealistic && is3D,
+      draw_crossing_posts: isRealistic && is3D,
       batch_multi_polygons: true,
-      simplify_tolerance_meters: lod === "Low" ? 0.35 : lod === "Medium" ? 0.15 : 0.0,
+      simplify_tolerance_meters:
+        lod === "Low" ? 0.35 : lod === "Medium" ? 0.15 : 0.0,
       sleeper_spacing_meters: 0.0,
     };
   }
 
   let show = true;
-  let options: RailwayRenderOptions = defaultsForLod("High");
+  let stylePreset: StylePreset = "realistic";
+  let show3dExtrusion = false;
+  let options: RailwayRenderOptions = defaultsForStyleAndLod(
+    "Realistic",
+    "AlternatingDash",
+    "High",
+  );
+
+  function applyPreset(preset: StylePreset, lod: RailwayLod) {
+    stylePreset = preset;
+    if (preset === "world_3d") {
+      options = defaultsForStyleAndLod("Realistic", "AlternatingDash", "CloseUp3D");
+      show3dExtrusion = true;
+    } else if (preset === "cartographic_dash") {
+      options = defaultsForStyleAndLod("Cartographic", "AlternatingDash", lod);
+      show3dExtrusion = false;
+    } else if (preset === "cartographic_ticks") {
+      options = defaultsForStyleAndLod("Cartographic", "CrossTicks", lod);
+      show3dExtrusion = false;
+    } else if (preset === "transit_map") {
+      options = defaultsForStyleAndLod("TransitMap", "AlternatingDash", lod);
+      show3dExtrusion = false;
+    } else {
+      options = defaultsForStyleAndLod("Realistic", "AlternatingDash", lod);
+      show3dExtrusion = lod === "CloseUp3D";
+    }
+  }
+
+  function onPresetChange(e: Event) {
+    const target = e.target as HTMLSelectElement;
+    const preset = target.value as StylePreset;
+    const defaultLod: RailwayLod =
+      preset === "world_3d"
+        ? "CloseUp3D"
+        : preset === "cartographic_dash" || preset === "cartographic_ticks"
+          ? "Medium"
+          : "High";
+    applyPreset(preset, defaultLod);
+  }
 
   function onLodChange(e: Event) {
     const target = e.target as HTMLSelectElement;
-    options = defaultsForLod(target.value as RailwayLod);
+    const lod = target.value as RailwayLod;
+    if (lod === "CloseUp3D" && options.style === "Realistic") {
+      stylePreset = "world_3d";
+    }
+    options = defaultsForStyleAndLod(
+      options.style,
+      options.cartographic_pattern,
+      lod,
+    );
+    show3dExtrusion = lod === "CloseUp3D" && options.style === "Realistic";
   }
 
   $: gj = $network
@@ -68,16 +153,30 @@
     : emptyGeojson();
 
   const bedTypes = [
+    "rail ballast shoulder",
     "rail ballast",
     "rail bed paved",
     "rail bed grass",
     "rail bed concrete",
     "rail bridge deck",
     "rail crossing deck",
+    "tram apron",
+    "rail map casing",
+    "tram map casing",
+    "transit map halo",
   ];
-  const sleeperTypes = ["rail sleeper", "rail sleeper concrete"];
+  const sleeperTypes = [
+    "rail sleeper",
+    "rail sleeper concrete",
+    "rail fastener",
+    "rail map line",
+    "tram map line",
+    "rail map tunnel",
+    "transit map line",
+  ];
   const railTypes = [
     "tram groove",
+    "rail base",
     "monorail beam",
     "rail low",
     "rail",
@@ -85,7 +184,79 @@
     "funicular cable",
     "rail guard",
     "rail switch frog",
+    "rail bridge parapet",
     "rail buffer stop",
+    "rail map dash",
+    "rail map tick",
+    "transit map highlight",
+  ];
+  const overheadTypes = [
+    "rail crossing post",
+    "catenary mast",
+    "catenary arm",
+    "catenary wire",
+  ];
+
+  const allFeatureColors: Record<string, string> = {
+    "rail ballast shoulder": "#6A6258",
+    "rail ballast": "#7A7166",
+    "rail bed paved": "#484C52",
+    "rail bed grass": "#628A4C",
+    "rail bed concrete": "#949592",
+    "rail bridge deck": "#62676E",
+    "rail bridge parapet": "#9EA3AA",
+    "rail crossing deck": "#766C62",
+    "tram apron": "#8E8D87",
+    "rail sleeper": "#5C402A",
+    "rail sleeper concrete": "#989690",
+    "rail fastener": "#3E4754",
+    "tram groove": "#181A1E",
+    "rail base": "#868D98",
+    "monorail beam": "#B6BAC0",
+    "rail low": "#BAC2CC",
+    rail: "#DEE4EC",
+    "third rail": "#DAA23A",
+    "funicular cable": "#9BA2AA",
+    "rail guard": "#ACB4BE",
+    "rail switch frog": "#F5F8FC",
+    "rail buffer stop": "#D23E34",
+    "rail crossing post": "#E4E8EE",
+    "catenary mast": "#586270",
+    "catenary arm": "#707A88",
+    "catenary wire": "#2A3038",
+    // Cartographic & TransitMap palette
+    "rail map casing": "#232B38",
+    "rail map line": "#232B38",
+    "rail map dash": "#F7F8FA",
+    "rail map tick": "#232B38",
+    "rail map tunnel": "#7C8798",
+    "tram map casing": "#1A4D6E",
+    "tram map line": "#38BDF8",
+    "transit map halo": "#FFFFFF",
+    "transit map highlight": "#F8FAFC",
+  };
+
+  const transitKindColors: Record<string, string> = {
+    tram: "#EA6A3A",
+    light_rail: "#1FA67A",
+    subway: "#4361EE",
+    rail: "#2B3A55",
+    preserved: "#8C5A3C",
+    narrow_gauge: "#7A5AF8",
+    monorail: "#0EA5E9",
+    funicular: "#D97706",
+    miniature: "#A855F7",
+  };
+
+  const colorExpression: any = [
+    "case",
+    ["==", ["get", "type"], "transit map line"],
+    constructMatchExpression(
+      ["get", "railway_kind"],
+      transitKindColors,
+      "#2B3A55",
+    ),
+    constructMatchExpression(["get", "type"], allFeatureColors, "#DEE4EC"),
   ];
 </script>
 
@@ -94,21 +265,10 @@
     {...layerId("railways-bed")}
     filter={["in", ["get", "type"], ["literal", bedTypes]]}
     layout={{
-      visibility: show ? "visible" : "none",
+      visibility: show && !show3dExtrusion ? "visible" : "none",
     }}
     paint={{
-      "fill-color": constructMatchExpression(
-        ["get", "type"],
-        {
-          "rail ballast": "#7A7166",
-          "rail bed paved": "#484C52",
-          "rail bed grass": "#628A4C",
-          "rail bed concrete": "#949592",
-          "rail bridge deck": "#62676E",
-          "rail crossing deck": "#766C62",
-        },
-        "#7A7166",
-      ),
+      "fill-color": colorExpression,
       "fill-opacity": 0.95,
     }}
   />
@@ -117,18 +277,11 @@
     {...layerId("railways-sleepers")}
     filter={["in", ["get", "type"], ["literal", sleeperTypes]]}
     layout={{
-      visibility: show ? "visible" : "none",
+      visibility: show && !show3dExtrusion ? "visible" : "none",
     }}
     paint={{
-      "fill-color": constructMatchExpression(
-        ["get", "type"],
-        {
-          "rail sleeper": "#5C402A",
-          "rail sleeper concrete": "#989690",
-        },
-        "#5C402A",
-      ),
-      "fill-opacity": 0.95,
+      "fill-color": colorExpression,
+      "fill-opacity": 0.96,
     }}
   />
 
@@ -136,25 +289,40 @@
     {...layerId("railways-rails")}
     filter={["in", ["get", "type"], ["literal", railTypes]]}
     layout={{
-      visibility: show ? "visible" : "none",
+      visibility: show && !show3dExtrusion ? "visible" : "none",
     }}
     paint={{
-      "fill-color": constructMatchExpression(
-        ["get", "type"],
-        {
-          "tram groove": "#181A1E",
-          "monorail beam": "#B6BAC0",
-          "rail low": "#BAC2CC",
-          rail: "#DEE4EC",
-          "third rail": "#DAA23A",
-          "funicular cable": "#9BA2AA",
-          "rail guard": "#ACB4BE",
-          "rail switch frog": "#F5F8FC",
-          "rail buffer stop": "#D23E34",
-        },
-        "#DEE4EC",
-      ),
+      "fill-color": colorExpression,
       "fill-opacity": 0.98,
+    }}
+  />
+
+  <FillLayer
+    {...layerId("railways-overhead")}
+    filter={["in", ["get", "type"], ["literal", overheadTypes]]}
+    layout={{
+      visibility: show && !show3dExtrusion ? "visible" : "none",
+    }}
+    paint={{
+      "fill-color": colorExpression,
+      "fill-opacity": 0.85,
+    }}
+  />
+
+  <FillExtrusionLayer
+    {...layerId("railways-3d")}
+    layout={{
+      visibility: show && show3dExtrusion ? "visible" : "none",
+    }}
+    paint={{
+      "fill-extrusion-color": colorExpression,
+      "fill-extrusion-base": ["coalesce", ["get", "base_height_m"], 0],
+      "fill-extrusion-height": [
+        "+",
+        ["coalesce", ["get", "base_height_m"], 0],
+        ["coalesce", ["get", "height_m"], 0.1],
+      ],
+      "fill-extrusion-opacity": 0.96,
     }}
   />
 </GeoJSON>
@@ -163,22 +331,57 @@
 
 {#if show}
   <details class="railway-opts">
-    <summary>Railway LOD &amp; flags</summary>
+    <summary>Railway style, LOD &amp; 3D flags</summary>
+    <label>
+      Style:
+      <select value={stylePreset} on:change={onPresetChange}>
+        <option value="realistic">Realistic (physical tracks)</option>
+        <option value="cartographic_dash">Cartographic (alternating dash)</option>
+        <option value="cartographic_ticks">Cartographic (cross-ticks)</option>
+        <option value="transit_map">Transit Map (mode-colored)</option>
+        <option value="world_3d">3D World Close-Up (3rd-person)</option>
+      </select>
+    </label>
     <label>
       LOD:
       <select value={options.lod} on:change={onLodChange}>
         <option value="Low">Low (regional)</option>
         <option value="Medium">Medium (city)</option>
         <option value="High">High (street-level)</option>
+        <option value="CloseUp3D">CloseUp3D (3rd-person world)</option>
       </select>
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={show3dExtrusion} />
+      3D Extrusion (tilt map to inspect)
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={options.emit_3d_attributes} />
+      Emit 3D heights &amp; materials
     </label>
     <label>
       <input type="checkbox" bind:checked={options.draw_track_bed} />
       Track beds
     </label>
     <label>
+      <input type="checkbox" bind:checked={options.draw_ballast_shoulders} />
+      Ballast shoulders
+    </label>
+    <label>
       <input type="checkbox" bind:checked={options.draw_sleepers} />
       Sleepers / ties
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={options.draw_fasteners} />
+      Rail tie-plate fasteners
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={options.draw_rail_foot} />
+      Stepped Vignoles rail foot
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={options.draw_tram_aprons} />
+      Streetcar header aprons
     </label>
     <label>
       <input type="checkbox" bind:checked={options.draw_tram_grooves} />
@@ -189,12 +392,28 @@
       3rd / 4th rail &amp; cable
     </label>
     <label>
+      <input type="checkbox" bind:checked={options.draw_catenary} />
+      Overhead catenary masts &amp; wires
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={options.draw_bridge_parapets} />
+      Viaduct bridge parapets
+    </label>
+    <label>
       <input type="checkbox" bind:checked={options.draw_intersection_tracks} />
       Intersection continuity
     </label>
     <label>
+      <input type="checkbox" bind:checked={options.draw_switch_details} />
+      Switch frogs &amp; check rails
+    </label>
+    <label>
       <input type="checkbox" bind:checked={options.draw_level_crossing_decks} />
       Level crossing decks
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={options.draw_crossing_posts} />
+      Crossing signal posts
     </label>
     <label>
       <input type="checkbox" bind:checked={options.draw_buffer_stops} />
