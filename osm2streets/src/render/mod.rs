@@ -5,7 +5,8 @@ mod marking;
 mod output;
 mod paint;
 mod railways;
-pub use railways::{RailwayLod, RailwayRenderOptions};
+mod railways_map_styles;
+pub use railways::{CartographicPattern, RailwayLod, RailwayRenderOptions, RailwayStyle};
 
 use std::collections::{BTreeMap, BTreeSet};
 

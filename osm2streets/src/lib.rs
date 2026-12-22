@@ -21,8 +21,8 @@ pub use self::intersection::{
 pub use self::operations::zip_sidepath::Sidepath;
 pub use self::railway::{RailwayElectrification, RailwayInfo, RailwayKind, RailwaySurface};
 pub use self::render::{
-    ArrowPlacement, ArrowStyle, Filter, LinePattern, LineStyle, MarkingStyle, RailwayLod,
-    RailwayRenderOptions,
+    ArrowPlacement, ArrowStyle, CartographicPattern, Filter, LinePattern, LineStyle, MarkingStyle,
+    RailwayLod, RailwayRenderOptions, RailwayStyle,
 };
 pub use self::road::{Road, StopLine, TrafficInterruption};
 pub use self::transform::Transformation;
