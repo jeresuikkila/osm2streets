@@ -1,24 +1,30 @@
-use geojson::Feature;
 use geom::{PolyLine, Pt2D};
 
 use super::railways::{
-    append_sleeper_rings, build_connector_polyline, compute_track_centers, map_edge_stub_length,
-    match_arm_tracks, maybe_simplify, pair_railway_arms, polyline_ribbon_ring, push_polygons,
+    append_sleeper_rings, build_connector_polyline, compute_track_centers,
+    extend_center_for_map_edges, match_arm_tracks, maybe_simplify, pair_railway_arms,
     stamp_intersection_props, CartographicPattern, GpsProjector, RailArm, RailwayLod,
     RailwayRenderOptions, RailwayStyle, RibbonSpine,
 };
+use super::railways_geojson::{push_flat_polygons, FlatPolygons, RailFeature};
 use crate::railway::{RailwayInfo, RailwayKind};
-use crate::{Intersection, IntersectionKind, LaneType, Road, StreetNetwork};
+use crate::{Intersection, LaneType, Road, StreetNetwork};
 
 /// Renders a railway road in `Cartographic` or `TransitMap` map style.
 pub(super) fn render_map_style_road(
+    streets: &StreetNetwork,
     road: &Road,
     info: &RailwayInfo,
     gps: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
-    let center = maybe_simplify(&road.center_line, opts.simplify_tolerance_meters);
+    let simplified = maybe_simplify(&road.center_line, opts.simplify_tolerance_meters);
+    let center = if opts.draw_intersection_tracks {
+        extend_center_for_map_edges(streets, road, simplified)
+    } else {
+        simplified
+    };
     if center.length().inner_meters() < 0.05 {
         return;
     }
@@ -26,16 +32,16 @@ pub(super) fn render_map_style_road(
     let first_idx = out.len();
     let track_centers = compute_track_centers(&center, info);
 
-    let mut casings = Vec::new();
-    let mut lines = Vec::new();
-    let mut dashes = Vec::new();
-    let mut ticks = Vec::new();
-    let mut tram_casings = Vec::new();
-    let mut tram_lines = Vec::new();
-    let mut tunnels = Vec::new();
-    let mut transit_halos = Vec::new();
-    let mut transit_lines = Vec::new();
-    let mut transit_highlights = Vec::new();
+    let mut casings = FlatPolygons::new();
+    let mut lines = FlatPolygons::new();
+    let mut dashes = FlatPolygons::new();
+    let mut ticks = FlatPolygons::new();
+    let mut tram_casings = FlatPolygons::new();
+    let mut tram_lines = FlatPolygons::new();
+    let mut tunnels = FlatPolygons::new();
+    let mut transit_halos = FlatPolygons::new();
+    let mut transit_lines = FlatPolygons::new();
+    let mut transit_highlights = FlatPolygons::new();
 
     for track in &track_centers {
         emit_map_track_geometry(
@@ -78,18 +84,14 @@ pub(super) fn render_map_style_road(
     let kind_str = info.kind.as_str();
     let style_str = opts.style.as_str();
     for f in &mut out[first_idx..] {
-        f.set_property("style", style_str);
-        f.set_property("railway_kind", kind_str);
-        f.set_property("road", road.id.0);
-        f.set_property("layer", road.layer);
-        f.set_property("lod", lod_str);
-        f.set_property("gauge", info.gauge_meters);
-        if info.embedded {
-            f.set_property("embedded", true);
-        }
-        if info.is_tunnel {
-            f.set_property("tunnel", true);
-        }
+        f.style = Some(style_str);
+        f.railway_kind = kind_str;
+        f.road_id = Some(road.id.0);
+        f.layer = Some(road.layer);
+        f.lod = lod_str;
+        f.gauge = Some(info.gauge_meters);
+        f.embedded = info.embedded;
+        f.tunnel = info.is_tunnel;
     }
 }
 
@@ -99,7 +101,7 @@ pub(super) fn render_map_style_embedded_highway(
     kind: RailwayKind,
     gps: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
     if !opts.draw_rails {
         return;
@@ -126,16 +128,16 @@ pub(super) fn render_map_style_embedded_highway(
     };
 
     let first_idx = out.len();
-    let mut casings = Vec::new();
-    let mut lines = Vec::new();
-    let mut dashes = Vec::new();
-    let mut ticks = Vec::new();
-    let mut tram_casings = Vec::new();
-    let mut tram_lines = Vec::new();
-    let mut tunnels = Vec::new();
-    let mut transit_halos = Vec::new();
-    let mut transit_lines = Vec::new();
-    let mut transit_highlights = Vec::new();
+    let mut casings = FlatPolygons::new();
+    let mut lines = FlatPolygons::new();
+    let mut dashes = FlatPolygons::new();
+    let mut ticks = FlatPolygons::new();
+    let mut tram_casings = FlatPolygons::new();
+    let mut tram_lines = FlatPolygons::new();
+    let mut tunnels = FlatPolygons::new();
+    let mut transit_halos = FlatPolygons::new();
+    let mut transit_lines = FlatPolygons::new();
+    let mut transit_highlights = FlatPolygons::new();
 
     for lane_pl in chosen_lanes {
         let track = maybe_simplify(lane_pl, opts.simplify_tolerance_meters);
@@ -180,13 +182,13 @@ pub(super) fn render_map_style_embedded_highway(
     let style_str = opts.style.as_str();
     let gauge = kind.default_gauge_meters();
     for f in &mut out[first_idx..] {
-        f.set_property("style", style_str);
-        f.set_property("railway_kind", kind_str);
-        f.set_property("road", road.id.0);
-        f.set_property("layer", road.layer);
-        f.set_property("lod", lod_str);
-        f.set_property("gauge", gauge);
-        f.set_property("embedded", true);
+        f.style = Some(style_str);
+        f.railway_kind = kind_str;
+        f.road_id = Some(road.id.0);
+        f.layer = Some(road.layer);
+        f.lod = lod_str;
+        f.gauge = Some(gauge);
+        f.embedded = true;
     }
 }
 
@@ -196,7 +198,7 @@ pub(super) fn render_map_style_intersection(
     intersection: &Intersection,
     gps: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
     let has_rail = intersection
         .roads
@@ -236,77 +238,6 @@ pub(super) fn render_map_style_intersection(
         }
     }
 
-    if arms.len() == 1 && intersection.kind == IntersectionKind::MapEdge {
-        let arm = &arms[0];
-        let info = arm.info;
-        let first_idx = out.len();
-        let mut casings = Vec::new();
-        let mut lines = Vec::new();
-        let mut dashes = Vec::new();
-        let mut ticks = Vec::new();
-        let mut tram_casings = Vec::new();
-        let mut tram_lines = Vec::new();
-        let mut tunnels = Vec::new();
-        let mut transit_halos = Vec::new();
-        let mut transit_lines = Vec::new();
-        let mut transit_highlights = Vec::new();
-
-        for &(pt, (ux, uy)) in &arm.tracks {
-            let stub_len = map_edge_stub_length(intersection, pt, ux, uy);
-            if stub_len < 0.08 {
-                continue;
-            }
-            let end_pt = Pt2D::new(pt.x() + ux * stub_len, pt.y() + uy * stub_len);
-            if let Ok(stub) = PolyLine::new(vec![pt, end_pt]) {
-                emit_map_track_geometry(
-                    &stub,
-                    info.kind,
-                    info.is_tunnel,
-                    gps,
-                    opts,
-                    &mut MapGeometryBuckets {
-                        casings: &mut casings,
-                        lines: &mut lines,
-                        dashes: &mut dashes,
-                        ticks: &mut ticks,
-                        tram_casings: &mut tram_casings,
-                        tram_lines: &mut tram_lines,
-                        tunnels: &mut tunnels,
-                        transit_halos: &mut transit_halos,
-                        transit_lines: &mut transit_lines,
-                        transit_highlights: &mut transit_highlights,
-                    },
-                );
-            }
-        }
-        flush_map_buckets(
-            out,
-            opts.batch_multi_polygons,
-            casings,
-            lines,
-            dashes,
-            ticks,
-            tram_casings,
-            tram_lines,
-            tunnels,
-            transit_halos,
-            transit_lines,
-            transit_highlights,
-        );
-        let style_str = opts.style.as_str();
-        stamp_intersection_props(
-            &mut out[first_idx..],
-            intersection.id.0,
-            info,
-            arm.layer,
-            opts.lod,
-        );
-        for f in &mut out[first_idx..] {
-            f.set_property("style", style_str);
-        }
-        return;
-    }
-
     if arms.len() < 2 {
         return;
     }
@@ -320,16 +251,16 @@ pub(super) fn render_map_style_intersection(
     let primary_info = arms[0].info;
     let primary_layer = arms.iter().map(|a| a.layer).max().unwrap_or(0);
 
-    let mut casings = Vec::new();
-    let mut lines = Vec::new();
-    let mut dashes = Vec::new();
-    let mut ticks = Vec::new();
-    let mut tram_casings = Vec::new();
-    let mut tram_lines = Vec::new();
-    let mut tunnels = Vec::new();
-    let mut transit_halos = Vec::new();
-    let mut transit_lines = Vec::new();
-    let mut transit_highlights = Vec::new();
+    let mut casings = FlatPolygons::new();
+    let mut lines = FlatPolygons::new();
+    let mut dashes = FlatPolygons::new();
+    let mut ticks = FlatPolygons::new();
+    let mut tram_casings = FlatPolygons::new();
+    let mut tram_lines = FlatPolygons::new();
+    let mut tunnels = FlatPolygons::new();
+    let mut transit_halos = FlatPolygons::new();
+    let mut transit_lines = FlatPolygons::new();
+    let mut transit_highlights = FlatPolygons::new();
 
     for (ia, ib) in pairs {
         let a = &arms[ia];
@@ -390,21 +321,21 @@ pub(super) fn render_map_style_intersection(
         opts.lod,
     );
     for f in &mut out[first_idx..] {
-        f.set_property("style", style_str);
+        f.style = Some(style_str);
     }
 }
 
 struct MapGeometryBuckets<'a> {
-    casings: &'a mut Vec<Vec<Vec<Vec<f64>>>>,
-    lines: &'a mut Vec<Vec<Vec<Vec<f64>>>>,
-    dashes: &'a mut Vec<Vec<Vec<Vec<f64>>>>,
-    ticks: &'a mut Vec<Vec<Vec<Vec<f64>>>>,
-    tram_casings: &'a mut Vec<Vec<Vec<Vec<f64>>>>,
-    tram_lines: &'a mut Vec<Vec<Vec<Vec<f64>>>>,
-    tunnels: &'a mut Vec<Vec<Vec<Vec<f64>>>>,
-    transit_halos: &'a mut Vec<Vec<Vec<Vec<f64>>>>,
-    transit_lines: &'a mut Vec<Vec<Vec<Vec<f64>>>>,
-    transit_highlights: &'a mut Vec<Vec<Vec<Vec<f64>>>>,
+    casings: &'a mut FlatPolygons,
+    lines: &'a mut FlatPolygons,
+    dashes: &'a mut FlatPolygons,
+    ticks: &'a mut FlatPolygons,
+    tram_casings: &'a mut FlatPolygons,
+    tram_lines: &'a mut FlatPolygons,
+    tunnels: &'a mut FlatPolygons,
+    transit_halos: &'a mut FlatPolygons,
+    transit_lines: &'a mut FlatPolygons,
+    transit_highlights: &'a mut FlatPolygons,
 }
 
 fn emit_map_track_geometry(
@@ -438,7 +369,6 @@ fn emit_cartographic_track(
     b: &mut MapGeometryBuckets<'_>,
 ) {
     if is_tunnel {
-        // Dashed subtle corridor for underground tunnels.
         let (w, dash, gap) = match opts.lod {
             RailwayLod::Low => (0.90, 4.5, 4.5),
             RailwayLod::Medium => (0.75, 3.0, 3.0),
@@ -448,7 +378,6 @@ fn emit_cartographic_track(
         return;
     }
 
-    // Streetcars get a refined, non-cluttering cartographic treatment over streets.
     if kind == RailwayKind::Tram {
         match opts.cartographic_pattern {
             CartographicPattern::AlternatingDash => {
@@ -457,30 +386,17 @@ fn emit_cartographic_track(
                 };
                 match opts.lod {
                     RailwayLod::Low => {
-                        if let Some(ring) = spine.centered_ring(0.78, gps) {
-                            b.tram_casings.push(vec![ring]);
-                        }
-                        if let Some(ring) = spine.centered_ring(0.42, gps) {
-                            b.tram_lines.push(vec![ring]);
-                        }
+                        spine.append_centered_ring(0.78, gps, b.tram_casings);
+                        spine.append_centered_ring(0.42, gps, b.tram_lines);
                     }
                     RailwayLod::Medium => {
-                        if let Some(ring) = spine.centered_ring(0.70, gps) {
-                            b.tram_casings.push(vec![ring]);
-                        }
-                        if let Some(ring) = spine.centered_ring(0.34, gps) {
-                            b.tram_lines.push(vec![ring]);
-                        }
+                        spine.append_centered_ring(0.70, gps, b.tram_casings);
+                        spine.append_centered_ring(0.34, gps, b.tram_lines);
                     }
                     RailwayLod::High | RailwayLod::CloseUp3D => {
-                        // Sleek dual cartographic streetcar lines inside a delicate casing halo.
-                        if let Some(ring) = spine.centered_ring(1.35, gps) {
-                            b.tram_casings.push(vec![ring]);
-                        }
+                        spine.append_centered_ring(1.35, gps, b.tram_casings);
                         for side in [-1.0, 1.0] {
-                            if let Some(ring) = spine.offset_ring(side * 0.42, 0.22, gps) {
-                                b.tram_lines.push(vec![ring]);
-                            }
+                            spine.append_offset_ring(side * 0.42, 0.22, gps, b.tram_lines);
                         }
                     }
                 }
@@ -491,8 +407,8 @@ fn emit_cartographic_track(
                     RailwayLod::Medium => (0.34, 4.5, 1.20, 0.22),
                     RailwayLod::High | RailwayLod::CloseUp3D => (0.28, 3.2, 1.15, 0.20),
                 };
-                if let Some(ring) = polyline_ribbon_ring(track, spine_w, gps) {
-                    b.tram_lines.push(vec![ring]);
+                if let Some(spine) = RibbonSpine::from_polyline(track) {
+                    spine.append_centered_ring(spine_w, gps, b.tram_lines);
                 }
                 append_sleeper_rings(track, tick_spacing, tick_len, tick_w, gps, b.ticks);
             }
@@ -500,7 +416,6 @@ fn emit_cartographic_track(
         return;
     }
 
-    // Heavy rail, light rail, subway, narrow gauge, monorail, funicular.
     let kind_scale = match kind {
         RailwayKind::Rail | RailwayKind::Preserved => 1.0,
         RailwayKind::Subway => 0.95,
@@ -519,8 +434,8 @@ fn emit_cartographic_track(
             };
             let casing_w = base_casing * kind_scale;
             let dash_w = casing_w * 0.56;
-            if let Some(ring) = polyline_ribbon_ring(track, casing_w, gps) {
-                b.casings.push(vec![ring]);
+            if let Some(spine) = RibbonSpine::from_polyline(track) {
+                spine.append_centered_ring(casing_w, gps, b.casings);
             }
             let (d, g) = if matches!(kind, RailwayKind::Monorail | RailwayKind::Funicular) {
                 (dash_len * 0.55, gap_len * 0.55)
@@ -539,8 +454,8 @@ fn emit_cartographic_track(
                     (0.38 * kind_scale, 3.0, 1.85 * kind_scale, 0.26 * kind_scale)
                 }
             };
-            if let Some(ring) = polyline_ribbon_ring(track, spine_w, gps) {
-                b.lines.push(vec![ring]);
+            if let Some(spine) = RibbonSpine::from_polyline(track) {
+                spine.append_centered_ring(spine_w, gps, b.lines);
             }
             append_sleeper_rings(track, spacing, tick_len, tick_w, gps, b.ticks);
         }
@@ -578,58 +493,53 @@ fn emit_transit_map_track(
     let Some(spine) = RibbonSpine::from_polyline(track) else {
         return;
     };
-    if let Some(ring) = spine.centered_ring(halo_w, gps) {
-        b.transit_halos.push(vec![ring]);
-    }
-    if let Some(ring) = spine.centered_ring(line_w, gps) {
-        b.transit_lines.push(vec![ring]);
-    }
-    // At High/CloseUp3D LOD, add a delicate crisp inner stripe so zoomed-in map views stay refined.
+    spine.append_centered_ring(halo_w, gps, b.transit_halos);
+    spine.append_centered_ring(line_w, gps, b.transit_lines);
     if matches!(opts.lod, RailwayLod::High | RailwayLod::CloseUp3D) {
         let hi_w = (line_w * 0.28).max(0.12);
         if kind == RailwayKind::Rail || kind == RailwayKind::Preserved {
             append_dash_rings(track, 2.8, 2.8, hi_w, gps, b.transit_highlights);
-        } else if let Some(ring) = spine.centered_ring(hi_w, gps) {
-            b.transit_highlights.push(vec![ring]);
+        } else {
+            spine.append_centered_ring(hi_w, gps, b.transit_highlights);
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn flush_map_buckets(
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
     batch: bool,
-    casings: Vec<Vec<Vec<Vec<f64>>>>,
-    lines: Vec<Vec<Vec<Vec<f64>>>>,
-    dashes: Vec<Vec<Vec<Vec<f64>>>>,
-    ticks: Vec<Vec<Vec<Vec<f64>>>>,
-    tram_casings: Vec<Vec<Vec<Vec<f64>>>>,
-    tram_lines: Vec<Vec<Vec<Vec<f64>>>>,
-    tunnels: Vec<Vec<Vec<Vec<f64>>>>,
-    transit_halos: Vec<Vec<Vec<Vec<f64>>>>,
-    transit_lines: Vec<Vec<Vec<Vec<f64>>>>,
-    transit_highlights: Vec<Vec<Vec<Vec<f64>>>>,
+    casings: FlatPolygons,
+    lines: FlatPolygons,
+    dashes: FlatPolygons,
+    ticks: FlatPolygons,
+    tram_casings: FlatPolygons,
+    tram_lines: FlatPolygons,
+    tunnels: FlatPolygons,
+    transit_halos: FlatPolygons,
+    transit_lines: FlatPolygons,
+    transit_highlights: FlatPolygons,
 ) {
-    push_polygons(out, casings, "rail map casing", batch);
-    push_polygons(out, tram_casings, "tram map casing", batch);
-    push_polygons(out, transit_halos, "transit map halo", batch);
-    push_polygons(out, lines, "rail map line", batch);
-    push_polygons(out, tram_lines, "tram map line", batch);
-    push_polygons(out, transit_lines, "transit map line", batch);
-    push_polygons(out, dashes, "rail map dash", batch);
-    push_polygons(out, ticks, "rail map tick", batch);
-    push_polygons(out, transit_highlights, "transit map highlight", batch);
-    push_polygons(out, tunnels, "rail map tunnel", batch);
+    push_flat_polygons(out, casings, "rail map casing", batch);
+    push_flat_polygons(out, tram_casings, "tram map casing", batch);
+    push_flat_polygons(out, transit_halos, "transit map halo", batch);
+    push_flat_polygons(out, lines, "rail map line", batch);
+    push_flat_polygons(out, tram_lines, "tram map line", batch);
+    push_flat_polygons(out, transit_lines, "transit map line", batch);
+    push_flat_polygons(out, dashes, "rail map dash", batch);
+    push_flat_polygons(out, ticks, "rail map tick", batch);
+    push_flat_polygons(out, transit_highlights, "transit map highlight", batch);
+    push_flat_polygons(out, tunnels, "rail map tunnel", batch);
 }
 
-/// Single-pass O(V + D) curve-following dash polygon generator in GPS coordinates (zero earcut).
+/// Single-pass O(V + D) curve-following dash polygon generator directly into `FlatPolygons`.
 pub(super) fn append_dash_rings(
     track: &PolyLine,
     dash_len: f64,
     gap_len: f64,
     width: f64,
     gps: &GpsProjector,
-    out_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
+    out_polys: &mut FlatPolygons,
 ) {
     let pts = track.points();
     if pts.len() < 2 || dash_len <= 0.0 || width <= 0.0 {
@@ -641,7 +551,7 @@ pub(super) fn append_dash_rings(
     }
 
     let est = (total_len / (dash_len + gap_len).max(0.1)).ceil() as usize + 1;
-    out_polys.reserve(est);
+    out_polys.reserve_rects(est);
 
     let mut in_dash = true;
     let mut remaining = dash_len;
@@ -670,9 +580,7 @@ pub(super) fn append_dash_rings(
 
             if remaining <= 1e-5 {
                 if in_dash {
-                    if let Some(ring) = fast_strip_ring(&cur_pts, width, gps) {
-                        out_polys.push(vec![ring]);
-                    }
+                    append_fast_strip_ring(&cur_pts, width, gps, out_polys);
                     cur_pts.clear();
                 }
                 in_dash = !in_dash;
@@ -685,27 +593,30 @@ pub(super) fn append_dash_rings(
     }
 
     if in_dash && cur_pts.len() >= 2 {
-        if let Some(ring) = fast_strip_ring(&cur_pts, width, gps) {
-            out_polys.push(vec![ring]);
-        }
+        append_fast_strip_ring(&cur_pts, width, gps, out_polys);
     }
 }
 
-/// Builds a fast mitered/beveled ribbon ring directly from a short list of points (zero earcut).
-pub(super) fn fast_strip_ring(pts: &[Pt2D], width: f64, gps: &GpsProjector) -> Option<Vec<Vec<f64>>> {
+/// Appends a fast mitered/beveled ribbon ring directly into `FlatPolygons` (zero earcut).
+fn append_fast_strip_ring(
+    pts: &[Pt2D],
+    width: f64,
+    gps: &GpsProjector,
+    out_polys: &mut FlatPolygons,
+) {
     if pts.len() < 2 {
-        return None;
+        return;
     }
     let hw = width / 2.0;
 
-    // Fast O(1) path for straight 2-point segments (majority of dashes).
+    // Fast O(1) zero-allocation path for straight 2-point segments (majority of dashes).
     if pts.len() == 2 {
         let (p0, p1) = (pts[0], pts[1]);
         let dx = p1.x() - p0.x();
         let dy = p1.y() - p0.y();
         let len = dx.hypot(dy);
         if len < 1e-4 {
-            return None;
+            return;
         }
         let nx = (-dy / len) * hw;
         let ny = (dx / len) * hw;
@@ -713,29 +624,23 @@ pub(super) fn fast_strip_ring(pts: &[Pt2D], width: f64, gps: &GpsProjector) -> O
         let c1 = gps.project_xy(p1.x() - nx, p1.y() - ny);
         let c2 = gps.project_xy(p1.x() + nx, p1.y() + ny);
         let c3 = gps.project_xy(p0.x() + nx, p0.y() + ny);
-        return Some(vec![
-            vec![c0[0], c0[1]],
-            vec![c1[0], c1[1]],
-            vec![c2[0], c2[1]],
-            vec![c3[0], c3[1]],
-            vec![c0[0], c0[1]],
-        ]);
+        out_polys.push_rect(c0, c1, c2, c3);
+        return;
     }
 
-    // Deduplicate near-identical points before computing vertex normals.
     let mut clean: Vec<Pt2D> = Vec::with_capacity(pts.len());
     for &p in pts {
-        if clean.last().is_none_or(|prev| {
-            (p.x() - prev.x()).hypot(p.y() - prev.y()) > 1e-3
-        }) {
+        if clean
+            .last()
+            .is_none_or(|prev| (p.x() - prev.x()).hypot(p.y() - prev.y()) > 1e-3)
+        {
             clean.push(p);
         }
     }
     if clean.len() < 2 {
-        return None;
+        return;
     }
 
-    // Compute per-segment unit normals.
     let n_segs = clean.len() - 1;
     let mut normals: Vec<(f64, f64)> = Vec::with_capacity(n_segs);
     for w in clean.windows(2) {
@@ -745,13 +650,15 @@ pub(super) fn fast_strip_ring(pts: &[Pt2D], width: f64, gps: &GpsProjector) -> O
         normals.push((-dy / len, dx / len));
     }
 
-    let mut left: Vec<Vec<f64>> = Vec::with_capacity(clean.len());
-    let mut right: Vec<Vec<f64>> = Vec::with_capacity(clean.len());
+    let start = out_polys.coords.len();
+    let n = clean.len();
+    out_polys.coords.reserve(n * 2 + 1);
+    let mut right: Vec<[f64; 2]> = Vec::with_capacity(n);
 
-    for idx in 0..clean.len() {
+    for idx in 0..n {
         let (nx, ny) = if idx == 0 {
             normals[0]
-        } else if idx == clean.len() - 1 {
+        } else if idx == n - 1 {
             normals[n_segs - 1]
         } else {
             let (n0x, n0y) = normals[idx - 1];
@@ -762,22 +669,22 @@ pub(super) fn fast_strip_ring(pts: &[Pt2D], width: f64, gps: &GpsProjector) -> O
             if blen < 1e-4 {
                 (n0x, n0y)
             } else {
-                // Clamp miter extension to 2x half-width to avoid spikes on acute bends.
                 let (ux, uy) = (bx / blen, by / blen);
                 let dot = (ux * n0x + uy * n0y).max(0.5);
                 (ux / dot, uy / dot)
             }
         };
         let p = clean[idx];
-        left.push(gps.project_vec(p.x() + nx * hw, p.y() + ny * hw));
-        right.push(gps.project_vec(p.x() - nx * hw, p.y() - ny * hw));
+        out_polys
+            .coords
+            .push(gps.project_xy(p.x() + nx * hw, p.y() + ny * hw));
+        right.push(gps.project_xy(p.x() - nx * hw, p.y() - ny * hw));
     }
-
-    let mut ring = Vec::with_capacity(left.len() + right.len() + 1);
-    ring.extend(left);
-    ring.extend(right.into_iter().rev());
-    if let Some(first) = ring.first().cloned() {
-        ring.push(first);
+    for pt in right.into_iter().rev() {
+        out_polys.coords.push(pt);
     }
-    Some(ring)
+    if let Some(&first) = out_polys.coords.get(start) {
+        out_polys.coords.push(first);
+    }
+    out_polys.finish_ring(start);
 }
