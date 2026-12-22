@@ -385,6 +385,7 @@ pub(super) fn append_bridge_parapets(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_catenary_features(
     center: &PolyLine,
+    track_centers: &[PolyLine],
     track_spines: &[Option<RibbonSpine>],
     bed_width: f64,
     info: &RailwayInfo,
@@ -419,6 +420,93 @@ pub(super) fn append_catenary_features(
         "catenary messenger",
         opts.batch_multi_polygons,
     );
+
+    // At CloseUp3D, stitch the contact wire (5.45 m) and upper messenger wire (6.08 m) together
+    // with vertical dropper wires every 7.0 m using zero-alloc affine GPS stepping.
+    if opts.lod == RailwayLod::CloseUp3D {
+        let spacing: f64 = 7.0;
+        let half_w: f64 = 0.024;
+        let mut dropper_polys = FlatPolygons::new();
+        for track in track_centers {
+            let total_len = track.length().inner_meters();
+            if total_len < 4.0 {
+                continue;
+            }
+            let first_d = (spacing * 0.5).min(total_len * 0.5);
+            let max_d = (total_len - 1.5).max(first_d + 0.05);
+            let est = ((max_d - first_d) / spacing).ceil().max(0.0) as usize + 1;
+            dropper_polys.reserve_rects(est);
+
+            let mut dist_so_far = 0.0;
+            let mut next_d = first_d;
+            for pair in track.points().windows(2) {
+                let (p0, p1) = (pair[0], pair[1]);
+                let dx = p1.x() - p0.x();
+                let dy = p1.y() - p0.y();
+                let seg_len = dx.hypot(dy);
+                if seg_len < 1e-6 {
+                    continue;
+                }
+                let seg_end = dist_so_far + seg_len;
+                if next_d <= seg_end {
+                    let inv_len = 1.0 / seg_len;
+                    let ux = dx * inv_len;
+                    let uy = dy * inv_len;
+                    let nx_u = -uy;
+                    let ny_u = ux;
+                    let tx = ux * half_w;
+                    let ty = uy * half_w;
+                    let nx = nx_u * half_w;
+                    let ny = ny_u * half_w;
+
+                    if !proj.rounds() {
+                        let along0 = next_d - dist_so_far;
+                        let [mut c_lon, mut c_lat] =
+                            proj.project_xy_raw(p0.x() + ux * along0, p0.y() + uy * along0);
+                        let [step_lon, step_lat] = proj.delta_xy(ux * spacing, uy * spacing);
+                        let d0 = proj.delta_xy(-tx - nx, -ty - ny);
+                        let d1 = proj.delta_xy(tx - nx, ty - ny);
+                        let d2 = proj.delta_xy(tx + nx, ty + ny);
+                        let d3 = proj.delta_xy(-tx + nx, -ty + ny);
+                        while next_d <= seg_end && next_d <= max_d {
+                            dropper_polys.push_rect(
+                                [c_lon + d0[0], c_lat + d0[1]],
+                                [c_lon + d1[0], c_lat + d1[1]],
+                                [c_lon + d2[0], c_lat + d2[1]],
+                                [c_lon + d3[0], c_lat + d3[1]],
+                            );
+                            c_lon += step_lon;
+                            c_lat += step_lat;
+                            next_d += spacing;
+                        }
+                    } else {
+                        while next_d <= seg_end && next_d <= max_d {
+                            let along = next_d - dist_so_far;
+                            let cx = p0.x() + ux * along;
+                            let cy = p0.y() + uy * along;
+                            dropper_polys.push_rect(
+                                proj.project_xy(cx - tx - nx, cy - ty - ny),
+                                proj.project_xy(cx + tx - nx, cy + ty - ny),
+                                proj.project_xy(cx + tx + nx, cy + ty + ny),
+                                proj.project_xy(cx - tx + nx, cy - ty + ny),
+                            );
+                            next_d += spacing;
+                        }
+                    }
+                }
+                dist_so_far = seg_end;
+                if next_d > max_d {
+                    break;
+                }
+            }
+        }
+        push_flat_polygons(
+            out,
+            dropper_polys,
+            "catenary dropper",
+            opts.batch_multi_polygons,
+        );
+    }
 
     // Interior tracks sandwiched on both sides by parallel tracks/platforms rely on exterior
     // cross-span supports rather than planting steel H-beams inside the narrow inter-track cess.
@@ -460,6 +548,9 @@ pub(super) fn append_catenary_features(
     let mut mast_polys = FlatPolygons::new();
     let mut arm_polys = FlatPolygons::new();
     let mut stay_polys = FlatPolygons::new();
+    let mut insulator_polys = FlatPolygons::new();
+    let emit_insulators = opts.lod == RailwayLod::CloseUp3D;
+    let ins_offset = (mast_offset - 0.36).max(0.4);
 
     let mut dist_so_far = 0.0;
     let mut next_mast = first_mast;
@@ -493,6 +584,21 @@ pub(super) fn append_catenary_features(
                         );
                         append_oriented_rect(mast_pt, ux, uy, 0.48, 0.48, proj, &mut base_polys);
                         append_oriented_rect(mast_pt, ux, uy, 0.26, 0.26, proj, &mut mast_polys);
+                        if emit_insulators {
+                            let ins_pt = Pt2D::new(
+                                cx + nx * (side * ins_offset),
+                                cy + ny * (side * ins_offset),
+                            );
+                            append_oriented_rect(
+                                ins_pt,
+                                ux,
+                                uy,
+                                0.28,
+                                0.18,
+                                proj,
+                                &mut insulator_polys,
+                            );
+                        }
                     }
                 } else {
                     let mast_pt = Pt2D::new(
@@ -501,6 +607,21 @@ pub(super) fn append_catenary_features(
                     );
                     append_oriented_rect(mast_pt, ux, uy, 0.48, 0.48, proj, &mut base_polys);
                     append_oriented_rect(mast_pt, ux, uy, 0.26, 0.26, proj, &mut mast_polys);
+                    if emit_insulators {
+                        let ins_pt = Pt2D::new(
+                            cx + nx * (mast_side * ins_offset),
+                            cy + ny * (mast_side * ins_offset),
+                        );
+                        append_oriented_rect(
+                            ins_pt,
+                            ux,
+                            uy,
+                            0.28,
+                            0.18,
+                            proj,
+                            &mut insulator_polys,
+                        );
+                    }
                 }
 
                 let arm_pt = Pt2D::new(cx + nx * arm_center_offset, cy + ny * arm_center_offset);
@@ -520,6 +641,12 @@ pub(super) fn append_catenary_features(
     push_flat_polygons(out, mast_polys, "catenary mast", opts.batch_multi_polygons);
     push_flat_polygons(out, arm_polys, "catenary arm", opts.batch_multi_polygons);
     push_flat_polygons(out, stay_polys, "catenary stay", opts.batch_multi_polygons);
+    push_flat_polygons(
+        out,
+        insulator_polys,
+        "catenary insulator",
+        opts.batch_multi_polygons,
+    );
 }
 
 /// Appends transverse overhead trolley span wires (5.56 m) and dark suspension hanger clamps
@@ -1222,6 +1349,8 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "catenary stay" => (6.10, 0.10, "galvanized_steel"),
         "catenary span" => (5.56, 0.04, "steel_cable"),
         "catenary hanger" => (5.44, 0.18, "dark_steel"),
+        "catenary dropper" => (5.45, 0.63, "steel_cable"),
+        "catenary insulator" => (5.48, 0.24, "ceramic"),
         "catenary wire" => (5.45, 0.05, "copper_wire"),
         "catenary messenger" => (6.08, 0.04, "copper_wire"),
         "rail low" => (0.02, 0.08, "steel"),

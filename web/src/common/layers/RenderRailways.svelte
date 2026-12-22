@@ -248,6 +248,8 @@
     "catenary stay",
     "catenary span",
     "catenary hanger",
+    "catenary dropper",
+    "catenary insulator",
     "catenary wire",
     "catenary messenger",
     "transit stop dot",
@@ -322,6 +324,8 @@
     "catenary stay": "#7D8796",
     "catenary span": "#545E6B",
     "catenary hanger": "#2A3038",
+    "catenary dropper": "#47515E",
+    "catenary insulator": "#5B3A29",
     "catenary wire": "#2A3038",
     "catenary messenger": "#3A424D",
     // Cartographic & TransitMap palette
