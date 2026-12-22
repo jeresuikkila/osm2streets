@@ -43,7 +43,19 @@ pub fn get_lane_specs_ltr(tags: &Tags, cfg: &MapConfig) -> Vec<LaneSpec> {
     };
 
     let muv_tags: Tag = tags.inner().iter().collect();
-    let mut lanes = lanes(&muv_tags, &[&country]).unwrap();
+    let Some(mut lanes) = lanes(&muv_tags, &[&country]) else {
+        if tags.contains_key("railway") {
+            let lt = LaneType::LightRail;
+            return vec![LaneSpec {
+                lt,
+                dir: Direction::Forward,
+                width: LaneSpec::typical_lane_width(lt),
+                allowed_turns: EnumSet::new(),
+                lane: None,
+            }];
+        }
+        panic!("muv_osm::lanes::lanes returned None for tags: {tags:?}");
+    };
     if lanes.lanes.is_empty() && !tags.inner().contains_key("lanes") {
         // Muv finds no lanes at all when a per-mode count like `lanes:bus=1` is tagged without
         // `lanes`, and a road without lanes has no width. Read the road again without those counts.
@@ -247,9 +259,13 @@ fn access_level_allowed(access: AccessLevel) -> bool {
 
 // Specifies the importance of different modes of transport in descending order
 // The raw outline is `train > car > bus > shared use > bicycle > foot`
-const RANKS: [Rank; 12] = [
+const RANKS: [Rank; 16] = [
     Rank::normal(TMode::LightRail, LaneType::LightRail),
+    Rank::normal(TMode::Tram, LaneType::LightRail),
     Rank::normal(TMode::Train, LaneType::LightRail),
+    Rank::normal(TMode::Subway, LaneType::LightRail),
+    Rank::normal(TMode::Monorail, LaneType::LightRail),
+    Rank::normal(TMode::Funicular, LaneType::LightRail),
     Rank::designated(TMode::Motorcar, LaneType::Driving),
     Rank::designated(TMode::Bus, LaneType::Bus),
     Rank::normal(TMode::Motorcar, LaneType::Driving),

@@ -79,13 +79,27 @@ impl OsmExtract {
         }
 
         // First deal with railways.
-        if tags.is("railway", "light_rail") {
-            self.roads.push((id, way.pts.clone(), tags.clone()));
-            return true;
-        }
-        if tags.is("railway", "rail") && cfg.include_railroads {
-            self.roads.push((id, way.pts.clone(), tags.clone()));
-            return true;
+        if let Some(railway) = tags.get("railway") {
+            let is_tunnel = tags
+                .get("tunnel")
+                .is_some_and(|v| !v.is_empty() && v != "no");
+            let keep = match railway.as_str() {
+                "light_rail" => true,
+                "rail" => cfg.include_railroads,
+                "tram" => cfg.include_trams,
+                "subway" => cfg.include_subways,
+                "narrow_gauge" | "monorail" | "funicular" | "preserved" | "miniature" => {
+                    cfg.include_other_railways
+                }
+                _ => false,
+            };
+            if keep {
+                if is_tunnel && !cfg.include_underground_railways {
+                    return false;
+                }
+                self.roads.push((id, way.pts.clone(), tags.clone()));
+                return true;
+            }
         }
 
         let highway = if let Some(x) = tags.get(osm::HIGHWAY) {

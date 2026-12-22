@@ -19,7 +19,11 @@ pub use self::intersection::{
     TrafficConflict,
 };
 pub use self::operations::zip_sidepath::Sidepath;
-pub use self::render::{ArrowPlacement, ArrowStyle, Filter, LinePattern, LineStyle, MarkingStyle};
+pub use self::railway::{RailwayElectrification, RailwayInfo, RailwayKind, RailwaySurface};
+pub use self::render::{
+    ArrowPlacement, ArrowStyle, Filter, LinePattern, LineStyle, MarkingStyle, RailwayLod,
+    RailwayRenderOptions,
+};
 pub use self::road::{Road, StopLine, TrafficInterruption};
 pub use self::transform::Transformation;
 pub use self::types::NamePerLanguage;
@@ -36,6 +40,7 @@ mod ids;
 mod intersection;
 mod operations;
 mod pathfinding;
+mod railway;
 mod render;
 mod road;
 mod transform;

@@ -61,6 +61,13 @@ pub struct Road {
 
     pub stop_line_start: StopLine,
     pub stop_line_end: StopLine,
+
+    /// Structured railway metadata if this road originates from an OSM `railway=*` way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub railway: Option<crate::RailwayInfo>,
+    /// Embedded streetcar / rail tracks on a regular highway (`embedded_rails=*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_rails: Option<crate::RailwayKind>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -155,6 +162,8 @@ impl Road {
             lane_specs_ltr,
             stop_line_start: StopLine::dummy(),
             stop_line_end: StopLine::dummy(),
+            railway: crate::RailwayInfo::from_osm_tags(&osm_tags),
+            embedded_rails: crate::railway::parse_embedded_rails(&osm_tags),
         };
 
         result.update_center_line(config.driving_side); // TODO delay this until trim_start and trim_end are calculated
@@ -196,6 +205,10 @@ impl Road {
         self.lane_specs_ltr
             .iter()
             .all(|spec| spec.lt == LaneType::LightRail)
+    }
+
+    pub fn is_railway(&self) -> bool {
+        self.railway.is_some() || self.is_light_rail()
     }
 
     pub fn is_service(&self) -> bool {
