@@ -574,6 +574,8 @@ impl StreetNetwork {
             }
         }
 
+        features.reserve(explicit_rails.len() * 8 + platform_roads.len() * 6 + 16);
+
         for entry in &explicit_rails {
             if is_map_style {
                 super::railways_map_styles::render_map_style_road(
@@ -778,6 +780,30 @@ pub(super) struct ParallelSides {
     pub(super) pos_dist: f64,
 }
 
+impl ParallelSides {
+    #[inline]
+    pub(super) fn merge(self, other: Self) -> Self {
+        let (neg, neg_dist) = match (self.neg, other.neg) {
+            (true, true) => (true, self.neg_dist.min(other.neg_dist)),
+            (true, false) => (true, self.neg_dist),
+            (false, true) => (true, other.neg_dist),
+            (false, false) => (false, 0.0),
+        };
+        let (pos, pos_dist) = match (self.pos, other.pos) {
+            (true, true) => (true, self.pos_dist.min(other.pos_dist)),
+            (true, false) => (true, self.pos_dist),
+            (false, true) => (true, other.pos_dist),
+            (false, false) => (false, 0.0),
+        };
+        Self {
+            neg,
+            pos,
+            neg_dist,
+            pos_dist,
+        }
+    }
+}
+
 /// Samples up to 3 `(point, unit_dir)` stations along `pl` at the given fractional positions,
 /// stored on the stack with zero heap allocations.
 fn sample_points_and_dirs_fracs(
@@ -841,6 +867,21 @@ pub(super) fn detect_parallel_sides(
     )
 }
 
+/// Detects adjacent same-layer boarding platforms only (zero cost when `platforms` is empty),
+/// allowing callers that already scanned `explicit_rails` to reuse those results without
+/// rescanning the rail network.
+fn detect_platform_sides(
+    center: &PolyLine,
+    layer: isize,
+    self_half_bed: f64,
+    platforms: &[PlatformBbox<'_>],
+) -> ParallelSides {
+    if platforms.is_empty() {
+        return ParallelSides::default();
+    }
+    detect_parallel_sides_with_platforms(center, &[], layer, self_half_bed, false, &[], platforms)
+}
+
 fn detect_parallel_sides_with_platforms(
     center: &PolyLine,
     excluded_road_ids: &[crate::RoadID],
@@ -850,12 +891,24 @@ fn detect_parallel_sides_with_platforms(
     explicit_rails: &[ExplicitRailEntry<'_>],
     platforms: &[PlatformBbox<'_>],
 ) -> ParallelSides {
-    if explicit_rails.len() <= 1 && platforms.is_empty() {
+    if explicit_rails.is_empty() && platforms.is_empty() {
         return ParallelSides::default();
     }
     let (samples, n_samples) = sample_points_and_dirs_fracs(center, [0.20, 0.50, 0.80]);
     if n_samples == 0 {
         return ParallelSides::default();
+    }
+
+    // Tight AABB of the 3 sample points rejects non-overlapping candidate roads in 4 scalar ops.
+    let mut s_min_x = f64::INFINITY;
+    let mut s_min_y = f64::INFINITY;
+    let mut s_max_x = f64::NEG_INFINITY;
+    let mut s_max_y = f64::NEG_INFINITY;
+    for &(pt, _) in &samples[..n_samples] {
+        s_min_x = s_min_x.min(pt.x());
+        s_min_y = s_min_y.min(pt.y());
+        s_max_x = s_max_x.max(pt.x());
+        s_max_y = s_max_y.max(pt.y());
     }
 
     let mut neg_best = [f64::INFINITY; 3];
@@ -875,6 +928,13 @@ fn detect_parallel_sides_with_platforms(
             continue;
         }
         let max_lateral = self_half_bed + other.half_bed + 3.2;
+        if s_max_x < other.min_x - max_lateral
+            || s_min_x > other.max_x + max_lateral
+            || s_max_y < other.min_y - max_lateral
+            || s_min_y > other.max_y + max_lateral
+        {
+            continue;
+        }
         let max_lateral_sq = max_lateral * max_lateral;
 
         for (si, &(pt, (ux, uy))) in samples[..n_samples].iter().enumerate() {
@@ -932,6 +992,13 @@ fn detect_parallel_sides_with_platforms(
             continue;
         }
         let max_lateral = self_half_bed + plat.half_width + 1.8;
+        if s_max_x < plat.min_x - max_lateral
+            || s_min_x > plat.max_x + max_lateral
+            || s_max_y < plat.min_y - max_lateral
+            || s_min_y > plat.max_y + max_lateral
+        {
+            continue;
+        }
         let max_lateral_sq = max_lateral * max_lateral;
         for (si, &(pt, (ux, uy))) in samples[..n_samples].iter().enumerate() {
             if pt.x() < plat.min_x - max_lateral
@@ -1114,31 +1181,34 @@ fn render_railway_road(
     } else {
         ParallelSides::default()
     };
-    let parallel_bed_sides = if opts.unify_parallel_corridors
+    let should_draw_bed = opts.draw_track_bed && (!info.embedded || opts.draw_embedded_track_bed);
+    let computed_rail_sides = if opts.unify_parallel_corridors
         && !info.is_bridge
         && !info.embedded
+        && opts.lod != RailwayLod::Low
+        && should_draw_bed
         && matches!(
             info.surface,
             RailwaySurface::Ballast | RailwaySurface::ConcreteSlab
         ) {
-        detect_parallel_sides(
+        Some(detect_parallel_sides(
             &center,
             &[road.id],
             road.layer,
             half_bed,
             false,
             explicit_rails,
-        )
+        ))
     } else {
-        ParallelSides::default()
+        None
     };
+    let parallel_bed_sides = computed_rail_sides.unwrap_or_default();
     // Only fuse adjacent double-track formations (<= bed_width + 1.4 m center-to-center) so wide
     // street medians and island boarding platforms remain cleanly open.
     let max_bed_fuse = bed_width + 1.4;
     let fuse_bed_neg = parallel_bed_sides.neg && parallel_bed_sides.neg_dist <= max_bed_fuse;
     let fuse_bed_pos = parallel_bed_sides.pos && parallel_bed_sides.pos_dist <= max_bed_fuse;
 
-    let should_draw_bed = opts.draw_track_bed && (!info.embedded || opts.draw_embedded_track_bed);
     if should_draw_bed {
         if opts.draw_ballast_shoulders && info.surface == RailwaySurface::Ballast {
             let sh_left = if fuse_bed_neg {
@@ -1430,15 +1500,19 @@ fn render_railway_road(
     // 4. Overhead catenary contact wire + exterior trackside masts / multi-track portal gantries.
     if opts.draw_catenary && super::railways_3d::has_overhead_catenary(info) {
         let corridor_sides = if opts.unify_parallel_corridors && !info.embedded {
-            detect_parallel_sides_with_platforms(
-                &center,
-                &[road.id],
-                road.layer,
-                half_bed,
-                false,
-                explicit_rails,
-                platforms,
-            )
+            if let Some(rail_sides) = computed_rail_sides {
+                rail_sides.merge(detect_platform_sides(&center, road.layer, half_bed, platforms))
+            } else {
+                detect_parallel_sides_with_platforms(
+                    &center,
+                    &[road.id],
+                    road.layer,
+                    half_bed,
+                    false,
+                    explicit_rails,
+                    platforms,
+                )
+            }
         } else {
             ParallelSides::default()
         };
