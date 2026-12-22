@@ -5,7 +5,7 @@ use geom::{Distance, Line, PolyLine, Polygon, Pt2D, Ring};
 use super::lane_markings::{LinePattern, LineStyle, MarkingStyle};
 use super::{serialize_features, Filter};
 use crate::road::RoadEdge;
-use crate::{CrossingKind, DrivingSide, Intersection, LaneType, Road, StreetNetwork};
+use crate::{BufferType, CrossingKind, DrivingSide, Intersection, LaneType, Road, StreetNetwork};
 
 impl StreetNetwork {
     pub fn to_intersection_markings_geojson(&self, filter: &Filter) -> Result<String> {
@@ -353,7 +353,7 @@ struct SeamEnd<'a> {
     /// The way through's direction at this end.
     dir: (f64, f64),
     width: f64,
-    /// Sidewalk widths on the left and right of the way through (0: none).
+    /// Sidewalk widths, their kerbs included, on the left and right of the way through (0: none).
     walk: (f64, f64),
 }
 
@@ -376,18 +376,23 @@ impl<'a> SeamEnd<'a> {
         }
         let sign = if incoming { 1.0 } else { -1.0 };
         let with_road = at_end == incoming;
-        let walk = |l: Option<&crate::LaneSpec>| {
+        // a sidewalk with the kerb it stands on
+        let walk = |l: Option<&crate::LaneSpec>, next: Option<&crate::LaneSpec>| {
+            let kerb = next.filter(|l| l.lt == LaneType::Buffer(BufferType::Curb));
             l.filter(|l| {
                 matches!(
                     l.lt,
                     LaneType::Sidewalk | LaneType::Footway | LaneType::SharedUse
                 )
             })
-            .map_or(0.0, |l| l.width.inner_meters())
+            .map_or(0.0, |l| {
+                l.width.inner_meters() + kerb.map_or(0.0, |k| k.width.inner_meters())
+            })
         };
+        let lanes = &road.lane_specs_ltr;
         let (first, last) = (
-            walk(road.lane_specs_ltr.first()),
-            walk(road.lane_specs_ltr.last()),
+            walk(lanes.first(), lanes.get(1)),
+            walk(lanes.last(), lanes.iter().rev().nth(1)),
         );
         Some(SeamEnd {
             road,
@@ -498,6 +503,12 @@ fn seam_lines(
         streets.config.driving_side,
         style,
     );
+    let (Some(end_a), Some(end_b)) = (
+        SeamEnd::new(roads[0], i, true),
+        SeamEnd::new(roads[1], i, false),
+    ) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for (key, kind, pa) in &a {
         let Some((_, _, pb)) = b.iter().find(|(k, kd, _)| k == key && kd == kind) else {
@@ -512,33 +523,43 @@ fn seam_lines(
             "bus lane line" => &style.bus_lane_line,
             _ => &style.lane_separator,
         };
-        if let Ok(line) = PolyLine::new(vec![*pa, *pb]) {
-            out.extend(
-                solid_parts(line_style, &line)
-                    .into_iter()
-                    .map(|p| (p, *kind)),
-            );
-        }
+        out.extend(
+            solid_parts(line_style, (*pa, end_a.dir), (*pb, end_b.dir))
+                .into_iter()
+                .map(|p| (p, *kind)),
+        );
     }
     out
 }
 
-/// The solid lines of a pattern along a short connector (its dashed lines left out).
-fn solid_parts(s: &LineStyle, line: &PolyLine) -> Vec<Polygon> {
-    let (w, off) = (
-        Distance::meters(s.width),
-        Distance::meters((s.spacing + s.width) / 2.0),
-    );
-    let one = |l: Result<PolyLine>| l.ok().and_then(|l| l.try_make_polygons(w).ok());
+/// The solid lines of a pattern along a short connector (its dashed lines left out), from one road's end to the
+/// other's: each a point and the direction there. A line's ends lie along the roads' ends, so it meets the lines it
+/// joins edge to edge, however far it goes sideways between them.
+fn solid_parts(s: &LineStyle, a: (Pt2D, (f64, f64)), b: (Pt2D, (f64, f64))) -> Vec<Polygon> {
+    let half = s.width / 2.0;
+    let side = (s.spacing + s.width) / 2.0;
+    // `off` metres to the right of an end's point
+    let at = |(p, dir): (Pt2D, (f64, f64)), off: f64| {
+        Pt2D::new(p.x() - off * dir.1, p.y() + off * dir.0)
+    };
+    let one = |off: f64| {
+        let first = at(a, off - half);
+        Ring::new(vec![
+            first,
+            at(b, off - half),
+            at(b, off + half),
+            at(a, off + half),
+            first,
+        ])
+        .ok()
+        .map(|r| r.into_polygon())
+    };
     match s.pattern {
         LinePattern::None | LinePattern::Dashed => Vec::new(),
-        LinePattern::Solid => one(Ok(line.clone())).into_iter().collect(),
-        LinePattern::DoubleSolid => [one(line.shift_left(off)), one(line.shift_right(off))]
-            .into_iter()
-            .flatten()
-            .collect(),
-        LinePattern::SolidDashed => one(line.shift_left(off)).into_iter().collect(),
-        LinePattern::DashedSolid => one(line.shift_right(off)).into_iter().collect(),
+        LinePattern::Solid => one(0.0).into_iter().collect(),
+        LinePattern::DoubleSolid => [one(-side), one(side)].into_iter().flatten().collect(),
+        LinePattern::SolidDashed => one(-side).into_iter().collect(),
+        LinePattern::DashedSolid => one(side).into_iter().collect(),
     }
 }
 
