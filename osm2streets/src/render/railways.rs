@@ -145,6 +145,9 @@ pub struct RailwayRenderOptions {
     pub draw_crossing_posts: bool,
     /// Render rail/tram boarding platforms (decks, tactile edges, 3D canopies) and stop/station markers.
     pub draw_platforms_and_stops: bool,
+    /// Suppress interior bridge parapets, pilasters, and map bridge casings between adjacent
+    /// same-layer parallel railway viaducts, and shift catenary masts onto exterior corridor edges.
+    pub unify_parallel_corridors: bool,
 
     /// Batch repeated geometry per road (e.g. all sleepers on a road) into `MultiPolygon`
     /// features. Dramatically reduces feature count, JSON size, and rendering time.
@@ -207,6 +210,7 @@ impl RailwayRenderOptions {
                 draw_bridge_parapets: false,
                 draw_crossing_posts: false,
                 draw_platforms_and_stops: true,
+                unify_parallel_corridors: true,
                 batch_multi_polygons: true,
                 compact_geojson: true,
                 coordinate_precision_decimals: 7,
@@ -243,6 +247,7 @@ impl RailwayRenderOptions {
                 draw_bridge_parapets: false,
                 draw_crossing_posts: false,
                 draw_platforms_and_stops: true,
+                unify_parallel_corridors: true,
                 batch_multi_polygons: true,
                 compact_geojson: true,
                 coordinate_precision_decimals: 7,
@@ -279,6 +284,7 @@ impl RailwayRenderOptions {
                 draw_bridge_parapets: false,
                 draw_crossing_posts: false,
                 draw_platforms_and_stops: true,
+                unify_parallel_corridors: true,
                 batch_multi_polygons: true,
                 compact_geojson: true,
                 coordinate_precision_decimals: 7,
@@ -315,6 +321,7 @@ impl RailwayRenderOptions {
                 draw_bridge_parapets: true,
                 draw_crossing_posts: true,
                 draw_platforms_and_stops: true,
+                unify_parallel_corridors: true,
                 batch_multi_polygons: true,
                 compact_geojson: true,
                 coordinate_precision_decimals: 8,
@@ -528,7 +535,9 @@ impl StreetNetwork {
         let gps = &proj;
         let is_map_style = opts.style != RailwayStyle::Realistic;
 
-        let mut explicit_rail_roads: Vec<&Road> = Vec::new();
+        let mut explicit_rails: Vec<ExplicitRailEntry<'_>> = Vec::new();
+        let mut platform_roads: Vec<(&Road, &crate::railway::RailwayPlatformInfo)> = Vec::new();
+        let mut platform_bboxes: Vec<PlatformBbox<'_>> = Vec::new();
         let mut embedded_candidates: Vec<(&Road, RailwayKind)> = Vec::new();
 
         for road in filter.roads(self) {
@@ -539,32 +548,15 @@ impl StreetNetwork {
                 if info.is_tunnel && !opts.include_tunnels {
                     continue;
                 }
-                if opts.include_embedded_on_roads {
-                    explicit_rail_roads.push(road);
-                }
-                if is_map_style {
-                    super::railways_map_styles::render_map_style_road(
-                        self,
-                        road,
-                        info,
-                        gps,
-                        opts,
-                        &mut features,
-                    );
-                } else {
-                    render_railway_road(self, road, info, gps, opts, &mut features);
-                }
+                explicit_rails.push(ExplicitRailEntry::new(road, info));
             } else {
                 if opts.draw_platforms_and_stops {
                     if let Some(ref plat) = road.railway_platform {
                         if opts.allows_kind(plat.kind) {
-                            super::railways_3d::render_railway_platform(
-                                road,
-                                plat,
-                                gps,
-                                opts,
-                                &mut features,
-                            );
+                            platform_roads.push((road, plat));
+                            if opts.unify_parallel_corridors && opts.draw_catenary && !is_map_style {
+                                platform_bboxes.push(PlatformBbox::new(road));
+                            }
                         }
                     }
                 }
@@ -578,13 +570,38 @@ impl StreetNetwork {
             }
         }
 
+        for entry in &explicit_rails {
+            if is_map_style {
+                super::railways_map_styles::render_map_style_road(
+                    self,
+                    entry.road,
+                    entry.info,
+                    &explicit_rails,
+                    gps,
+                    opts,
+                    &mut features,
+                );
+            } else {
+                render_railway_road(
+                    self,
+                    entry.road,
+                    entry.info,
+                    &explicit_rails,
+                    &platform_bboxes,
+                    gps,
+                    opts,
+                    &mut features,
+                );
+            }
+        }
+
+        for (road, plat) in platform_roads {
+            super::railways_3d::render_railway_platform(road, plat, gps, opts, &mut features);
+        }
+
         if !embedded_candidates.is_empty() {
-            let explicit_bboxes: Vec<ExplicitRailBbox<'_>> = explicit_rail_roads
-                .iter()
-                .map(|r| ExplicitRailBbox::new(r))
-                .collect();
             for (road, kind) in embedded_candidates {
-                if has_nearby_explicit_railway(road, &explicit_bboxes) {
+                if has_nearby_explicit_railway(road, &explicit_rails) {
                     continue;
                 }
                 if is_map_style {
@@ -608,6 +625,7 @@ impl StreetNetwork {
                     super::railways_map_styles::render_map_style_intersection(
                         self,
                         intersection,
+                        &explicit_rails,
                         gps,
                         opts,
                         &mut features,
@@ -629,15 +647,52 @@ impl StreetNetwork {
     }
 }
 
-struct ExplicitRailBbox<'a> {
-    road: &'a Road,
+pub(super) struct ExplicitRailEntry<'a> {
+    pub(super) road: &'a Road,
+    pub(super) info: &'a RailwayInfo,
+    pub(super) half_bed: f64,
     min_x: f64,
     min_y: f64,
     max_x: f64,
     max_y: f64,
 }
 
-impl<'a> ExplicitRailBbox<'a> {
+impl<'a> ExplicitRailEntry<'a> {
+    fn new(road: &'a Road, info: &'a RailwayInfo) -> Self {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in road.center_line.points() {
+            min_x = min_x.min(p.x());
+            min_y = min_y.min(p.y());
+            max_x = max_x.max(p.x());
+            max_y = max_y.max(p.y());
+        }
+        let n_tracks = info.tracks.max(1) as usize;
+        let half_bed = track_bed_width(info, road, n_tracks) * 0.5;
+        Self {
+            road,
+            info,
+            half_bed,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
+    }
+}
+
+struct PlatformBbox<'a> {
+    road: &'a Road,
+    half_width: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl<'a> PlatformBbox<'a> {
     fn new(road: &'a Road) -> Self {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
@@ -651,6 +706,7 @@ impl<'a> ExplicitRailBbox<'a> {
         }
         Self {
             road,
+            half_width: road.half_width().inner_meters(),
             min_x,
             min_y,
             max_x,
@@ -659,16 +715,259 @@ impl<'a> ExplicitRailBbox<'a> {
     }
 }
 
+/// Adjacency of same-layer parallel railway corridors on the negative (`-nx, -ny`) and positive
+/// (`+nx, +ny`) normal sides of a track centerline, plus the lateral center-to-center distance
+/// used to bridge interior viaduct deck seams seamlessly.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ParallelSides {
+    pub(super) neg: bool,
+    pub(super) pos: bool,
+    pub(super) neg_dist: f64,
+    pub(super) pos_dist: f64,
+}
+
+/// Samples up to 3 `(point, unit_dir)` stations along `pl` at the given fractional positions,
+/// stored on the stack with zero heap allocations.
+fn sample_points_and_dirs_fracs(
+    pl: &PolyLine,
+    fracs: [f64; 3],
+) -> ([(Pt2D, (f64, f64)); 3], usize) {
+    let mut out = [(Pt2D::new(0.0, 0.0), (0.0, 0.0)); 3];
+    let total_len = pl.length().inner_meters();
+    if total_len < 1e-4 {
+        return (out, 0);
+    }
+    let targets = [
+        total_len * fracs[0],
+        total_len * fracs[1],
+        total_len * fracs[2],
+    ];
+    let mut count = 0usize;
+    let mut dist = 0.0;
+    for pair in pl.points().windows(2) {
+        let (p0, p1) = (pair[0], pair[1]);
+        let dx = p1.x() - p0.x();
+        let dy = p1.y() - p0.y();
+        let seg = dx.hypot(dy);
+        if seg < 1e-6 {
+            continue;
+        }
+        let inv = 1.0 / seg;
+        let dir = (dx * inv, dy * inv);
+        let seg_end = dist + seg;
+        while count < 3 && targets[count] <= seg_end + 1e-6 {
+            let f = ((targets[count] - dist) * inv).clamp(0.0, 1.0);
+            out[count] = (Pt2D::new(p0.x() + dx * f, p0.y() + dy * f), dir);
+            count += 1;
+        }
+        dist = seg_end;
+        if count >= 3 {
+            break;
+        }
+    }
+    (out, count)
+}
+
+/// Detects adjacent same-layer parallel railway roads (and optionally boarding platforms) flanking
+/// `center` on its `-1.0` (`neg`) and/or `+1.0` (`pos`) normal sides.
+pub(super) fn detect_parallel_sides(
+    center: &PolyLine,
+    excluded_road_ids: &[crate::RoadID],
+    layer: isize,
+    self_half_bed: f64,
+    bridge_only: bool,
+    explicit_rails: &[ExplicitRailEntry<'_>],
+) -> ParallelSides {
+    detect_parallel_sides_with_platforms(
+        center,
+        excluded_road_ids,
+        layer,
+        self_half_bed,
+        bridge_only,
+        explicit_rails,
+        &[],
+    )
+}
+
+fn detect_parallel_sides_with_platforms(
+    center: &PolyLine,
+    excluded_road_ids: &[crate::RoadID],
+    layer: isize,
+    self_half_bed: f64,
+    bridge_only: bool,
+    explicit_rails: &[ExplicitRailEntry<'_>],
+    platforms: &[PlatformBbox<'_>],
+) -> ParallelSides {
+    if explicit_rails.len() <= 1 && platforms.is_empty() {
+        return ParallelSides::default();
+    }
+    let (samples, n_samples) = sample_points_and_dirs_fracs(center, [0.20, 0.50, 0.80]);
+    if n_samples == 0 {
+        return ParallelSides::default();
+    }
+
+    let mut neg_best = [f64::INFINITY; 3];
+    let mut pos_best = [f64::INFINITY; 3];
+
+    for other in explicit_rails {
+        if excluded_road_ids.contains(&other.road.id) || other.info.embedded {
+            continue;
+        }
+        if bridge_only {
+            // Parallel tracks on the same elevated viaduct frequently differ by ±1 in OSM `layer`
+            // tags when one span crosses an extra lower way.
+            if !other.info.is_bridge || (other.road.layer - layer).abs() > 1 {
+                continue;
+            }
+        } else if other.road.layer != layer {
+            continue;
+        }
+        let max_lateral = self_half_bed + other.half_bed + 3.2;
+        let max_lateral_sq = max_lateral * max_lateral;
+
+        for (si, &(pt, (ux, uy))) in samples[..n_samples].iter().enumerate() {
+            if pt.x() < other.min_x - max_lateral
+                || pt.x() > other.max_x + max_lateral
+                || pt.y() < other.min_y - max_lateral
+                || pt.y() > other.max_y + max_lateral
+            {
+                continue;
+            }
+            let nx = -uy;
+            let ny = ux;
+            for pair in other.road.center_line.points().windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let abx = b.x() - a.x();
+                let aby = b.y() - a.y();
+                let len_sq = abx * abx + aby * aby;
+                if len_sq < 1e-9 {
+                    continue;
+                }
+                // Require parallel alignment: |dot| >= 0.85 (~31 deg), zero sqrt.
+                let proj = ux * abx + uy * aby;
+                if proj * proj < 0.7225 * len_sq {
+                    continue;
+                }
+                let t = (((pt.x() - a.x()) * abx + (pt.y() - a.y()) * aby) / len_sq).clamp(0.0, 1.0);
+                let dvx = (a.x() + t * abx) - pt.x();
+                let dvy = (a.y() + t * aby) - pt.y();
+                let dist_sq = dvx * dvx + dvy * dvy;
+                if dist_sq > max_lateral_sq {
+                    continue;
+                }
+                let along = dvx * ux + dvy * uy;
+                let lat = dvx * nx + dvy * ny;
+                // Must be abreast (not a collinear continuation ahead/behind) and laterally distinct.
+                if along.abs() > 1.5 || lat.abs() < 0.45 {
+                    continue;
+                }
+                let abs_lat = lat.abs();
+                if lat < 0.0 {
+                    if abs_lat < neg_best[si] {
+                        neg_best[si] = abs_lat;
+                    }
+                } else if abs_lat < pos_best[si] {
+                    pos_best[si] = abs_lat;
+                }
+            }
+        }
+    }
+
+    // Also treat adjacent same-layer boarding platforms as occupied sides so catenary masts stay
+    // clear of passenger decks.
+    for plat in platforms {
+        if plat.road.layer != layer {
+            continue;
+        }
+        let max_lateral = self_half_bed + plat.half_width + 1.8;
+        let max_lateral_sq = max_lateral * max_lateral;
+        for (si, &(pt, (ux, uy))) in samples[..n_samples].iter().enumerate() {
+            if pt.x() < plat.min_x - max_lateral
+                || pt.x() > plat.max_x + max_lateral
+                || pt.y() < plat.min_y - max_lateral
+                || pt.y() > plat.max_y + max_lateral
+            {
+                continue;
+            }
+            let nx = -uy;
+            let ny = ux;
+            for pair in plat.road.center_line.points().windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let abx = b.x() - a.x();
+                let aby = b.y() - a.y();
+                let len_sq = abx * abx + aby * aby;
+                if len_sq < 1e-9 {
+                    continue;
+                }
+                let proj = ux * abx + uy * aby;
+                if proj * proj < 0.7225 * len_sq {
+                    continue;
+                }
+                let t = (((pt.x() - a.x()) * abx + (pt.y() - a.y()) * aby) / len_sq).clamp(0.0, 1.0);
+                let dvx = (a.x() + t * abx) - pt.x();
+                let dvy = (a.y() + t * aby) - pt.y();
+                if dvx * dvx + dvy * dvy > max_lateral_sq {
+                    continue;
+                }
+                let along = dvx * ux + dvy * uy;
+                let lat = dvx * nx + dvy * ny;
+                if along.abs() > 1.5 || lat.abs() < 0.45 {
+                    continue;
+                }
+                let abs_lat = lat.abs();
+                if lat < 0.0 {
+                    if abs_lat < neg_best[si] {
+                        neg_best[si] = abs_lat;
+                    }
+                } else if abs_lat < pos_best[si] {
+                    pos_best[si] = abs_lat;
+                }
+            }
+        }
+    }
+
+    let resolve_side = |best: [f64; 3]| -> (bool, f64) {
+        let mut count = 0usize;
+        let mut max_d = 0.0_f64;
+        for &d in &best[..n_samples] {
+            if d.is_finite() {
+                count += 1;
+                max_d = max_d.max(d);
+            }
+        }
+        let mid_hit = n_samples >= 2 && best[1].is_finite();
+        let matched = if n_samples < 3 {
+            count >= 1
+        } else {
+            mid_hit || count >= 2
+        };
+        if matched {
+            (true, max_d)
+        } else {
+            (false, 0.0)
+        }
+    };
+
+    let (neg, neg_dist) = resolve_side(neg_best);
+    let (pos, pos_dist) = resolve_side(pos_best);
+    ParallelSides {
+        neg,
+        pos,
+        neg_dist,
+        pos_dist,
+    }
+}
+
 /// Returns true if any explicit `railway=*` road on the same layer runs roughly parallel
 /// (`|dot| >= 0.70`) within half the road's width (plus 2m margin) of `road` at its start, middle,
 /// or end. Uses an O(1) AABB pre-filter before segment checks and avoids false positives where a
 /// perpendicular tramway merely crosses the street.
-fn has_nearby_explicit_railway(road: &Road, explicit_rails: &[ExplicitRailBbox<'_>]) -> bool {
+fn has_nearby_explicit_railway(road: &Road, explicit_rails: &[ExplicitRailEntry<'_>]) -> bool {
     if explicit_rails.is_empty() {
         return false;
     }
-    let samples = sample_road_points_and_dirs(&road.center_line);
-    if samples.is_empty() {
+    let (samples, n_samples) = sample_points_and_dirs_fracs(&road.center_line, [0.05, 0.50, 0.95]);
+    if n_samples == 0 {
         return false;
     }
     let max_dist = road.half_width().inner_meters() + 2.0;
@@ -677,7 +976,7 @@ fn has_nearby_explicit_railway(road: &Road, explicit_rails: &[ExplicitRailBbox<'
         if rail.road.layer != road.layer {
             continue;
         }
-        for &(pt, (rx, ry)) in &samples {
+        for &(pt, (rx, ry)) in &samples[..n_samples] {
             if pt.x() < rail.min_x - max_dist
                 || pt.x() > rail.max_x + max_dist
                 || pt.y() < rail.min_y - max_dist
@@ -707,40 +1006,6 @@ fn has_nearby_explicit_railway(road: &Road, explicit_rails: &[ExplicitRailBbox<'
     false
 }
 
-/// Samples up to 3 `(point, unit_dir)` stations along `pl` at 5%, 50%, and 95% of its length.
-fn sample_road_points_and_dirs(pl: &PolyLine) -> Vec<(Pt2D, (f64, f64))> {
-    let total_len = pl.length().inner_meters();
-    if total_len < 1e-4 {
-        return Vec::new();
-    }
-    let targets = [total_len * 0.05, total_len * 0.50, total_len * 0.95];
-    let mut out = Vec::with_capacity(3);
-    let mut t_idx = 0usize;
-    let mut dist = 0.0;
-    for pair in pl.points().windows(2) {
-        let (p0, p1) = (pair[0], pair[1]);
-        let dx = p1.x() - p0.x();
-        let dy = p1.y() - p0.y();
-        let seg = dx.hypot(dy);
-        if seg < 1e-6 {
-            continue;
-        }
-        let inv = 1.0 / seg;
-        let dir = (dx * inv, dy * inv);
-        let seg_end = dist + seg;
-        while t_idx < targets.len() && targets[t_idx] <= seg_end + 1e-6 {
-            let f = ((targets[t_idx] - dist) * inv).clamp(0.0, 1.0);
-            out.push((Pt2D::new(p0.x() + dx * f, p0.y() + dy * f), dir));
-            t_idx += 1;
-        }
-        dist = seg_end;
-        if t_idx >= targets.len() {
-            break;
-        }
-    }
-    out
-}
-
 fn point_to_segment_dist_sq(p: Pt2D, a: Pt2D, b: Pt2D) -> f64 {
     let abx = b.x() - a.x();
     let aby = b.y() - a.y();
@@ -755,10 +1020,13 @@ fn point_to_segment_dist_sq(p: Pt2D, a: Pt2D, b: Pt2D) -> f64 {
     dx * dx + dy * dy
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_railway_road(
     streets: &StreetNetwork,
     road: &Road,
     info: &RailwayInfo,
+    explicit_rails: &[ExplicitRailEntry<'_>],
+    platforms: &[PlatformBbox<'_>],
     gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<RailFeature>,
@@ -788,6 +1056,13 @@ fn render_railway_road(
 
     // 1. Track bed (ballast shoulders + ballast / paved streetcar bed / grass / concrete slab / bridge deck).
     let bed_width = track_bed_width(info, road, track_centers.len());
+    let half_bed = bed_width * 0.5;
+    let bridge_sides = if opts.unify_parallel_corridors && info.is_bridge && !info.embedded {
+        detect_parallel_sides(&center, &[road.id], road.layer, half_bed, true, explicit_rails)
+    } else {
+        ParallelSides::default()
+    };
+
     let should_draw_bed = opts.draw_track_bed && (!info.embedded || opts.draw_embedded_track_bed);
     if should_draw_bed {
         if opts.draw_ballast_shoulders && info.surface == RailwaySurface::Ballast {
@@ -796,7 +1071,30 @@ fn render_railway_road(
             }
         }
         let bed_type = surface_bed_type(info.surface);
-        if let Some(polys) = center_spine.centered_flat(bed_width, gps) {
+        if info.is_bridge && !info.embedded && (bridge_sides.neg || bridge_sides.pos) {
+            // Seamlessly extend the shared interior side(s) of a parallel viaduct deck so adjacent
+            // spans merge into a single continuous viaduct slab with zero gap between tracks.
+            let left_ext = if bridge_sides.neg {
+                (bridge_sides.neg_dist * 0.5 + 0.15).clamp(half_bed, half_bed + 2.5)
+            } else {
+                half_bed
+            };
+            let right_ext = if bridge_sides.pos {
+                (bridge_sides.pos_dist * 0.5 + 0.15).clamp(half_bed, half_bed + 2.5)
+            } else {
+                half_bed
+            };
+            let mut deck_polys = FlatPolygons::new();
+            center_spine.append_offset_ring(
+                (right_ext - left_ext) * 0.5,
+                left_ext + right_ext,
+                gps,
+                &mut deck_polys,
+            );
+            if !deck_polys.is_empty() {
+                out.push(RailFeature::new(bed_type, deck_polys));
+            }
+        } else if let Some(polys) = center_spine.centered_flat(bed_width, gps) {
             out.push(RailFeature::new(bed_type, polys));
         }
         if info.surface == RailwaySurface::Grass
@@ -811,6 +1109,7 @@ fn render_railway_road(
             &center,
             &center_spine,
             bed_width,
+            bridge_sides,
             gps,
             opts,
             out,
@@ -995,13 +1294,27 @@ fn render_railway_road(
         }
     }
 
-    // 4. Overhead catenary contact wire + trackside masts/cantilever arms.
+    // 4. Overhead catenary contact wire + exterior trackside masts / multi-track portal gantries.
     if opts.draw_catenary && super::railways_3d::has_overhead_catenary(info) {
+        let corridor_sides = if opts.unify_parallel_corridors && !info.embedded {
+            detect_parallel_sides_with_platforms(
+                &center,
+                &[road.id],
+                road.layer,
+                half_bed,
+                false,
+                explicit_rails,
+                platforms,
+            )
+        } else {
+            ParallelSides::default()
+        };
         super::railways_3d::append_catenary_features(
             &center,
             &track_spines,
             bed_width,
             info,
+            corridor_sides,
             gps,
             opts,
             out,
@@ -1206,7 +1519,7 @@ fn sleeper_dimensions(info: &RailwayInfo, opts: &RailwayRenderOptions) -> (f64, 
     (spacing, length, width)
 }
 
-fn track_bed_width(info: &RailwayInfo, road: &Road, num_tracks: usize) -> f64 {
+pub(super) fn track_bed_width(info: &RailwayInfo, road: &Road, num_tracks: usize) -> f64 {
     if info.embedded {
         // Keep streetcar track bed compact around the rails.
         return info.gauge_meters + 0.55;
@@ -1500,6 +1813,7 @@ pub(super) fn append_sleeper_rings(
 /// One railway road's end touching an intersection, with per-track endpoints ordered left-to-right
 /// as seen looking INTO the intersection.
 pub(super) struct RailArm<'a> {
+    pub(super) road_id: crate::RoadID,
     pub(super) info: &'a RailwayInfo,
     pub(super) layer: isize,
     /// `(endpoint, incoming_unit_dir)` for each parallel track, ordered L->R looking into `i`.
@@ -1548,6 +1862,7 @@ impl<'a> RailArm<'a> {
             }
         }
         Some(Self {
+            road_id: road.id,
             info,
             layer: road.layer,
             tracks,
@@ -3227,6 +3542,169 @@ mod tests {
                 .iter()
                 .any(|f| f.property("road").and_then(|v| v.as_u64()) == Some(hwy_id.0 as u64)),
             "Parallel overlapping explicit tramway must deduplicate embedded_rails highway"
+        );
+    }
+
+    #[test]
+    fn test_unified_parallel_viaducts_and_catenary() {
+        let mut net = StreetNetwork::blank();
+        net.gps_bounds = GPSBounds::from(vec![
+            geom::LonLat::new(-122.34, 47.60),
+            geom::LonLat::new(-122.32, 47.62),
+        ]);
+
+        let add_bridge_track = |net: &mut StreetNetwork, y: f64| -> crate::RoadID {
+            let mut tags = Tags::empty();
+            tags.insert("railway", "rail");
+            tags.insert("bridge", "viaduct");
+            tags.insert("electrified", "contact_line");
+            tags.insert("layer", "1");
+            let i0 = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(10.0, y),
+                IntersectionKind::Terminus,
+                IntersectionControl::Uncontrolled,
+            );
+            let i1 = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(70.0, y),
+                IntersectionKind::Terminus,
+                IntersectionControl::Uncontrolled,
+            );
+            let rid = net.next_road_id();
+            net.insert_road(Road::new(
+                rid,
+                Vec::new(),
+                i0,
+                i1,
+                PolyLine::must_new(vec![Pt2D::new(10.0, y), Pt2D::new(70.0, y)]),
+                tags,
+                &MapConfig::default(),
+            ));
+            rid
+        };
+
+        // Two parallel electrified viaduct tracks 4.4 m apart, digitized in the same direction (+x).
+        let r_north = add_bridge_track(&mut net, 20.0);
+        let r_south = add_bridge_track(&mut net, 24.4);
+
+        let poly_count = |feats: &[Feature], rid: crate::RoadID, ty: &str| -> usize {
+            feats
+                .iter()
+                .filter(|f| {
+                    f.property("road").and_then(|v| v.as_u64()) == Some(rid.0 as u64)
+                        && f.property("type").and_then(|v| v.as_str()) == Some(ty)
+                })
+                .map(|f| match f.geometry.as_ref().map(|g| &g.value) {
+                    Some(geojson::Value::Polygon(_)) => 1,
+                    Some(geojson::Value::MultiPolygon(mp)) => mp.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+
+        // 1. Unified CloseUp3D: each track emits ONLY 1 outer parapet (not 2!), and masts sit on
+        // opposite exterior sides (r_north shifts to -y, r_south stays on +y).
+        let opts_3d = RailwayRenderOptions::world_3d();
+        let f3d = net.railway_features(&Filter::All, &opts_3d).unwrap();
+        assert_eq!(poly_count(&f3d, r_north, "rail bridge parapet"), 1);
+        assert_eq!(poly_count(&f3d, r_south, "rail bridge parapet"), 1);
+
+        let mast_mean_lat = |rid: crate::RoadID| -> f64 {
+            let f = f3d
+                .iter()
+                .find(|f| {
+                    f.property("road").and_then(|v| v.as_u64()) == Some(rid.0 as u64)
+                        && f.property("type").and_then(|v| v.as_str()) == Some("catenary mast")
+                })
+                .expect("expected catenary mast");
+            let ring = match &f.geometry.as_ref().unwrap().value {
+                geojson::Value::Polygon(p) => &p[0],
+                geojson::Value::MultiPolygon(mp) => &mp[0][0],
+                _ => panic!("expected polygon"),
+            };
+            ring.iter().map(|c| c[1]).sum::<f64>() / ring.len() as f64
+        };
+        let rail_mean_lat = |rid: crate::RoadID| -> f64 {
+            let f = f3d
+                .iter()
+                .find(|f| {
+                    f.property("road").and_then(|v| v.as_u64()) == Some(rid.0 as u64)
+                        && f.property("type").and_then(|v| v.as_str()) == Some("rail")
+                })
+                .expect("expected rail");
+            let ring = match &f.geometry.as_ref().unwrap().value {
+                geojson::Value::MultiPolygon(mp) => &mp[0][0],
+                _ => panic!("expected multipolygon"),
+            };
+            ring.iter().map(|c| c[1]).sum::<f64>() / ring.len() as f64
+        };
+        // Note: GPS latitude decreases as map y increases, so r_north (-y exterior) has HIGHER lat
+        // than its rail, while r_south (+y exterior) has LOWER lat than its rail!
+        assert!(
+            mast_mean_lat(r_north) > rail_mean_lat(r_north),
+            "r_north catenary mast should flip to exterior (-y / higher lat) side"
+        );
+        assert!(
+            mast_mean_lat(r_south) < rail_mean_lat(r_south),
+            "r_south catenary mast should remain on exterior (+y / lower lat) side"
+        );
+
+        // 2. Unified Cartographic map style: 1 outer bridge casing + 2 outer abutment wings = 3 rings
+        // per track (instead of 6 rings with interior walls & inward wings).
+        let opts_map = RailwayRenderOptions::cartographic(RailwayLod::Medium);
+        let fmap = net.railway_features(&Filter::All, &opts_map).unwrap();
+        assert_eq!(poly_count(&fmap, r_north, "rail map bridge"), 3);
+        assert_eq!(poly_count(&fmap, r_south, "rail map bridge"), 3);
+
+        // 3. Disabling `unify_parallel_corridors` restores isolated per-way parapets & bridge casings.
+        let mut opts_ununified = opts_3d.clone();
+        opts_ununified.unify_parallel_corridors = false;
+        let f3d_raw = net.railway_features(&Filter::All, &opts_ununified).unwrap();
+        assert_eq!(poly_count(&f3d_raw, r_north, "rail bridge parapet"), 2);
+        assert_eq!(poly_count(&f3d_raw, r_south, "rail bridge parapet"), 2);
+
+        let mut opts_map_raw = opts_map.clone();
+        opts_map_raw.unify_parallel_corridors = false;
+        let fmap_raw = net.railway_features(&Filter::All, &opts_map_raw).unwrap();
+        assert_eq!(poly_count(&fmap_raw, r_north, "rail map bridge"), 6);
+        assert_eq!(poly_count(&fmap_raw, r_south, "rail map bridge"), 6);
+
+        // 4. Add a 3rd track on the south edge (y = 28.8) so r_south becomes an INTERIOR middle track:
+        // middle track must emit ZERO parapets, ZERO pilasters, ZERO map bridge casings, and ZERO
+        // catenary masts while preserving its rails, bridge deck, and overhead catenary wires.
+        let r_far_south = add_bridge_track(&mut net, 28.8);
+        let f3d_3 = net.railway_features(&Filter::All, &opts_3d).unwrap();
+        assert_eq!(poly_count(&f3d_3, r_north, "rail bridge parapet"), 1);
+        assert_eq!(poly_count(&f3d_3, r_south, "rail bridge parapet"), 0);
+        assert_eq!(poly_count(&f3d_3, r_south, "rail bridge pilaster"), 0);
+        assert_eq!(poly_count(&f3d_3, r_south, "catenary mast"), 0);
+        assert_eq!(poly_count(&f3d_3, r_south, "catenary wire"), 1);
+        assert_eq!(poly_count(&f3d_3, r_far_south, "rail bridge parapet"), 1);
+
+        let fmap_3 = net.railway_features(&Filter::All, &opts_map).unwrap();
+        assert_eq!(poly_count(&fmap_3, r_south, "rail map bridge"), 0);
+        assert_eq!(poly_count(&fmap_3, r_south, "rail map bridge deck"), 1);
+
+        // 5. Standalone double-track way (`tracks=2`) upgrades to 2-mast portal gantries.
+        let mut portal_tags = Tags::empty();
+        portal_tags.insert("railway", "rail");
+        portal_tags.insert("tracks", "2");
+        portal_tags.insert("electrified", "contact_line");
+        let portal_net = make_single_road_network(portal_tags, 40.0);
+        let portal_feats = portal_net.railway_features(&Filter::All, &opts_3d).unwrap();
+        let portal_masts: usize = portal_feats
+            .iter()
+            .filter(|f| f.property("type").and_then(|v| v.as_str()) == Some("catenary mast"))
+            .map(|f| match f.geometry.as_ref().map(|g| &g.value) {
+                Some(geojson::Value::Polygon(_)) => 1,
+                Some(geojson::Value::MultiPolygon(mp)) => mp.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(
+            portal_masts >= 2 && portal_masts % 2 == 0,
+            "standalone tracks=2 corridor should emit paired 2-mast portal gantries, got {portal_masts}"
         );
     }
 }
