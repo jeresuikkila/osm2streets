@@ -248,7 +248,8 @@ pub(super) fn append_bridge_parapets(
 }
 
 /// Appends overhead catenary contact wires (5.45 m elevation) and, on non-embedded corridors,
-/// trackside steel H-beam masts (6.4 m) with cantilevered support arms (5.55 m).
+/// an upper messenger wire (6.08 m), concrete mast footings, steel H-beam masts (6.4 m), and
+/// two-level cantilever brackets (5.55 m registration arm + 6.10 m upper stay).
 pub(super) fn append_catenary_features(
     center: &PolyLine,
     track_spines: &[Option<RibbonSpine>],
@@ -265,11 +266,22 @@ pub(super) fn append_catenary_features(
     }
     push_flat_polygons(out, wire_polys, "catenary wire", opts.batch_multi_polygons);
 
-    // 2. Trackside masts + cantilever cross-arms only on dedicated right-of-way (not embedded
-    // streetcars where poles would land in adjacent car lanes).
+    // 2. Dedicated right-of-way catenary truss: upper messenger wire + trackside masts/footings
+    // (omitted on embedded streetcars so poles never land in adjacent car lanes).
     if info.embedded {
         return;
     }
+
+    let mut messenger_polys = FlatPolygons::new();
+    for spine in track_spines.iter().flatten() {
+        spine.append_centered_ring(0.038, proj, &mut messenger_polys);
+    }
+    push_flat_polygons(
+        out,
+        messenger_polys,
+        "catenary messenger",
+        opts.batch_multi_polygons,
+    );
 
     let total_len = center.length().inner_meters();
     if total_len < 6.0 {
@@ -289,8 +301,10 @@ pub(super) fn append_catenary_features(
     let arm_len = mast_offset + far_reach + 0.12;
     let arm_center_offset = (mast_offset - far_reach) * 0.5;
 
+    let mut base_polys = FlatPolygons::new();
     let mut mast_polys = FlatPolygons::new();
     let mut arm_polys = FlatPolygons::new();
+    let mut stay_polys = FlatPolygons::new();
 
     let mut dist_so_far = 0.0;
     let mut next_mast = first_mast;
@@ -317,10 +331,12 @@ pub(super) fn append_catenary_features(
                 let cy = p0.y() + uy * along;
 
                 let mast_pt = Pt2D::new(cx + nx * mast_offset, cy + ny * mast_offset);
-                append_oriented_rect(mast_pt, ux, uy, 0.28, 0.28, proj, &mut mast_polys);
+                append_oriented_rect(mast_pt, ux, uy, 0.48, 0.48, proj, &mut base_polys);
+                append_oriented_rect(mast_pt, ux, uy, 0.26, 0.26, proj, &mut mast_polys);
 
                 let arm_pt = Pt2D::new(cx + nx * arm_center_offset, cy + ny * arm_center_offset);
-                append_oriented_rect(arm_pt, ux, uy, arm_len, 0.14, proj, &mut arm_polys);
+                append_oriented_rect(arm_pt, ux, uy, arm_len, 0.13, proj, &mut arm_polys);
+                append_oriented_rect(arm_pt, ux, uy, arm_len, 0.09, proj, &mut stay_polys);
 
                 next_mast += mast_spacing;
             }
@@ -331,8 +347,10 @@ pub(super) fn append_catenary_features(
         }
     }
 
+    push_flat_polygons(out, base_polys, "catenary base", opts.batch_multi_polygons);
     push_flat_polygons(out, mast_polys, "catenary mast", opts.batch_multi_polygons);
     push_flat_polygons(out, arm_polys, "catenary arm", opts.batch_multi_polygons);
+    push_flat_polygons(out, stay_polys, "catenary stay", opts.batch_multi_polygons);
 }
 
 /// Appends terminus buffer stops with red impact crossbeam plus, at `High`/`CloseUp3D`,
@@ -516,12 +534,33 @@ pub(super) fn append_tunnel_portals(
     }
 }
 
-/// Appends signal / gate mast posts at the outer corners of a rail-road grade crossing.
+/// Appends 3D grade-crossing signal mast assemblies (pedestal base, slender mast, dark twin-lamp
+/// signal head, protruding crimson warning lamps, and top crossbuck bar) at rail-road crossings.
 pub(super) fn append_crossing_posts(
     arms: &[RailArm<'_>],
     proj: &GpsProjector,
-    post_polys: &mut FlatPolygons,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<RailFeature>,
 ) {
+    let mut base_polys = FlatPolygons::new();
+    let mut post_polys = FlatPolygons::new();
+    let mut head_polys = FlatPolygons::new();
+    let mut light_polys = FlatPolygons::new();
+    let mut crossbuck_polys = FlatPolygons::new();
+
+    let mut emit_signal = |post_pt: Pt2D, ux: f64, uy: f64| {
+        append_oriented_rect(post_pt, ux, uy, 0.44, 0.44, proj, &mut base_polys);
+        append_oriented_rect(post_pt, ux, uy, 0.15, 0.15, proj, &mut post_polys);
+        // Signal bar and crossbuck face oncoming road traffic (wide along track `(ux, uy)`) while
+        // wrapping cleanly outside the 0.15 m mast so they stay visible from every angle.
+        append_oriented_rect(post_pt, ux, uy, 0.22, 0.88, proj, &mut head_polys);
+        for side in [-1.0, 1.0] {
+            let lamp_pt = Pt2D::new(post_pt.x() + ux * (side * 0.27), post_pt.y() + uy * (side * 0.27));
+            append_oriented_rect(lamp_pt, ux, uy, 0.30, 0.22, proj, &mut light_polys);
+        }
+        append_oriented_rect(post_pt, ux, uy, 0.20, 0.98, proj, &mut crossbuck_polys);
+    };
+
     for arm in arms {
         if arm.info.embedded || arm.info.kind == RailwayKind::Monorail {
             continue;
@@ -541,7 +580,7 @@ pub(super) fn append_crossing_posts(
             p_right.x() - ux * 0.65 + nx * half_clear,
             p_right.y() - uy * 0.65 + ny * half_clear,
         );
-        append_oriented_rect(post_pt, ux, uy, 0.24, 0.24, proj, post_polys);
+        emit_signal(post_pt, ux, uy);
 
         if n > 1 {
             let (lux, luy) = d_left;
@@ -551,9 +590,20 @@ pub(super) fn append_crossing_posts(
                 p_left.x() - lux * 0.65 + lnx * half_clear,
                 p_left.y() - luy * 0.65 + lny * half_clear,
             );
-            append_oriented_rect(left_pt, lux, luy, 0.24, 0.24, proj, post_polys);
+            emit_signal(left_pt, lux, luy);
         }
     }
+
+    push_flat_polygons(out, base_polys, "rail crossing base", opts.batch_multi_polygons);
+    push_flat_polygons(out, post_polys, "rail crossing post", opts.batch_multi_polygons);
+    push_flat_polygons(out, head_polys, "rail crossing head", opts.batch_multi_polygons);
+    push_flat_polygons(out, light_polys, "rail crossing light", opts.batch_multi_polygons);
+    push_flat_polygons(
+        out,
+        crossbuck_polys,
+        "rail crossing crossbuck",
+        opts.batch_multi_polygons,
+    );
 }
 
 /// Stamps physical 3D extrusion elevations (`base_height_m`, `height_m`) and PBR-friendly
@@ -623,10 +673,17 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "rail buffer frame" => (0.19, 0.78, "weathered_steel"),
         "rail buffer stop" => (0.22, 0.92, "painted_steel_red"),
         "rail buffer pad" => (0.78, 0.30, "dark_steel"),
-        "rail crossing post" => (0.00, 3.20, "painted_steel"),
-        "catenary mast" => (0.00, 6.40, "galvanized_steel"),
-        "catenary arm" => (5.55, 0.14, "galvanized_steel"),
+        "rail crossing base" => (0.00, 0.42, "concrete_wall"),
+        "rail crossing post" => (0.42, 2.88, "painted_steel"),
+        "rail crossing head" => (2.34, 0.38, "dark_steel"),
+        "rail crossing light" => (2.41, 0.24, "signal_red"),
+        "rail crossing crossbuck" => (2.88, 0.24, "painted_steel"),
+        "catenary base" => (0.00, 0.36, "concrete_wall"),
+        "catenary mast" => (0.36, 6.04, "galvanized_steel"),
+        "catenary arm" => (5.55, 0.13, "galvanized_steel"),
+        "catenary stay" => (6.10, 0.10, "galvanized_steel"),
         "catenary wire" => (5.45, 0.05, "copper_wire"),
+        "catenary messenger" => (6.08, 0.04, "copper_wire"),
         "rail low" => (0.02, 0.08, "steel"),
         "rail map casing" | "tram map casing" | "transit map halo" => (0.01, 0.01, "map_casing"),
         "rail map line" | "tram map line" | "transit map line" => (0.02, 0.015, "map_line"),
@@ -966,6 +1023,55 @@ pub(super) fn render_railway_platform(
                         f.base_height_m = Some(plat_h);
                         f.height_m = Some(pillar_h);
                         f.material = Some("galvanized_steel");
+                    }
+                }
+
+                // Waiting benches placed cleanly in the bays between shelter pillars.
+                if n_pillars >= 2 {
+                    let mut bench_polys = FlatPolygons::new();
+                    for idx in 0..(n_pillars - 1) {
+                        let f0 = 0.12 + 0.76 * (idx as f64 / (n_pillars - 1) as f64);
+                        let f1 = 0.12 + 0.76 * ((idx + 1) as f64 / (n_pillars - 1) as f64);
+                        let mid_frac = (f0 + f1) * 0.5;
+                        if let Some((pt, (ux, uy))) =
+                            sample_point_and_dir(&canopy_pl, canopy_len * mid_frac)
+                        {
+                            append_oriented_rect(pt, ux, uy, 0.52, 1.85, proj, &mut bench_polys);
+                        }
+                    }
+                    let b_start = out.len();
+                    push_flat_polygons(
+                        out,
+                        bench_polys,
+                        "rail platform bench",
+                        opts.batch_multi_polygons,
+                    );
+                    if opts.emit_3d_attributes {
+                        for f in &mut out[b_start..] {
+                            f.base_height_m = Some(plat_h);
+                            f.height_m = Some(0.46);
+                            f.material = Some("wood");
+                        }
+                    }
+                }
+
+                // Suspended under-canopy station signage panel facing both tracks.
+                if let Some((pt, (ux, uy))) = sample_point_and_dir(&canopy_pl, canopy_len * 0.5) {
+                    let mut sign_polys = FlatPolygons::new();
+                    append_oriented_rect(pt, ux, uy, 0.14, 2.20, proj, &mut sign_polys);
+                    let s_start = out.len();
+                    push_flat_polygons(
+                        out,
+                        sign_polys,
+                        "rail platform sign",
+                        opts.batch_multi_polygons,
+                    );
+                    if opts.emit_3d_attributes {
+                        for f in &mut out[s_start..] {
+                            f.base_height_m = Some(plat_h + 2.15);
+                            f.height_m = Some(0.36);
+                            f.material = Some("transit_sign");
+                        }
                     }
                 }
 
