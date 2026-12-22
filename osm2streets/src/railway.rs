@@ -333,6 +333,20 @@ impl RailwayStop {
                 };
                 (k, false)
             }
+            Some("stop") => {
+                let k = if tags.is("tram", "yes") {
+                    RailwayKind::Tram
+                } else if tags.is("light_rail", "yes") {
+                    RailwayKind::LightRail
+                } else if tags.is("subway", "yes") {
+                    RailwayKind::Subway
+                } else if tags.is("train", "yes") || tags.is("rail", "yes") {
+                    RailwayKind::Rail
+                } else {
+                    return None;
+                };
+                (k, false)
+            }
             _ => return None,
         };
         Some(Self {

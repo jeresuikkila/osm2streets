@@ -46,7 +46,18 @@ impl OsmExtract {
         self.osm_node_ids.insert(node.pt.to_hashable(), id);
 
         if let Some(stop) = osm2streets::RailwayStop::from_osm_node_tags(node.pt, &node.tags) {
-            self.railway_stops.push(stop);
+            if let Some(existing) = self.railway_stops.iter_mut().find(|other| {
+                other.kind == stop.kind
+                    && other.name.is_some()
+                    && other.name == stop.name
+                    && other.pt.dist_to(stop.pt).inner_meters() < 15.0
+            }) {
+                if stop.is_station && !existing.is_station {
+                    *existing = stop;
+                }
+            } else {
+                self.railway_stops.push(stop);
+            }
         }
 
         if node.tags.is(osm::HIGHWAY, "traffic_signals") {

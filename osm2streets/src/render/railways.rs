@@ -447,16 +447,18 @@ impl StreetNetwork {
         opts: &RailwayRenderOptions,
     ) -> Result<String> {
         let features = self.railway_features(filter, opts)?;
+        if opts.compact_geojson {
+            return super::railways_geojson::serialize_features_compact(
+                &features,
+                opts.coordinate_precision_decimals,
+            );
+        }
         let gj = geojson::GeoJson::from(geojson::FeatureCollection {
             bbox: None,
             features,
             foreign_members: None,
         });
-        if opts.compact_geojson {
-            Ok(serde_json::to_string(&gj)?)
-        } else {
-            Ok(serde_json::to_string_pretty(&gj)?)
-        }
+        Ok(serde_json::to_string_pretty(&gj)?)
     }
 
     /// Feature-list renderer for streetcars and other railways, supporting styles, LODs, and flags.
