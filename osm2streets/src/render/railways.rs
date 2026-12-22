@@ -1725,7 +1725,7 @@ fn render_railway_intersection(
     let mut third_rail_polys = FlatPolygons::new();
     let mut cable_polys = FlatPolygons::new();
     let mut wire_polys = FlatPolygons::new();
-    let mut crossing_post_polys = FlatPolygons::new();
+    let mut messenger_polys = FlatPolygons::new();
     let mut portal_pier_polys = FlatPolygons::new();
     let mut portal_lintel_polys = FlatPolygons::new();
 
@@ -1810,6 +1810,9 @@ fn render_railway_intersection(
 
             if opts.draw_catenary && super::railways_3d::has_overhead_catenary(info) {
                 curve_spine.append_centered_ring(0.055, gps, &mut wire_polys);
+                if !info.embedded {
+                    curve_spine.append_centered_ring(0.038, gps, &mut messenger_polys);
+                }
             }
 
             if !opts.draw_rails {
@@ -1942,10 +1945,6 @@ fn render_railway_intersection(
         );
     }
 
-    if opts.draw_crossing_posts && has_driveable_road && !primary_info.embedded {
-        super::railways_3d::append_crossing_posts(&arms, gps, &mut crossing_post_polys);
-    }
-
     let sleeper_type = match (primary_info.kind, primary_info.surface) {
         (RailwayKind::LightRail | RailwayKind::Subway, _)
         | (_, RailwaySurface::ConcreteSlab) => "rail sleeper concrete",
@@ -2013,12 +2012,9 @@ fn render_railway_intersection(
         "funicular cable",
         opts.batch_multi_polygons,
     );
-    push_flat_polygons(
-        out,
-        crossing_post_polys,
-        "rail crossing post",
-        opts.batch_multi_polygons,
-    );
+    if opts.draw_crossing_posts && has_driveable_road && !primary_info.embedded {
+        super::railways_3d::append_crossing_posts(&arms, gps, opts, out);
+    }
     push_flat_polygons(
         out,
         portal_pier_polys,
@@ -2032,6 +2028,12 @@ fn render_railway_intersection(
         opts.batch_multi_polygons,
     );
     push_flat_polygons(out, wire_polys, "catenary wire", opts.batch_multi_polygons);
+    push_flat_polygons(
+        out,
+        messenger_polys,
+        "catenary messenger",
+        opts.batch_multi_polygons,
+    );
 
     stamp_intersection_props(
         &mut out[first_idx..],
@@ -2690,8 +2692,11 @@ mod tests {
         assert!(types.contains(&"rail base"));
         assert!(types.contains(&"rail"));
         assert!(types.contains(&"catenary wire"));
+        assert!(types.contains(&"catenary messenger"));
+        assert!(types.contains(&"catenary base"));
         assert!(types.contains(&"catenary mast"));
         assert!(types.contains(&"catenary arm"));
+        assert!(types.contains(&"catenary stay"));
 
         // Every feature carries physical 3D extrusion attributes
         for f in &feats {
@@ -2713,6 +2718,7 @@ mod tests {
         assert!(base_h("rail") > base_h("rail base"));
         assert!(base_h("rail base") > base_h("rail sleeper"));
         assert!(base_h("catenary wire") > 5.0);
+        assert!(base_h("catenary messenger") > base_h("catenary wire"));
 
         // 2. Viaduct bridge emits raised concrete parapets
         let mut bridge_tags = Tags::empty();
@@ -2746,6 +2752,53 @@ mod tests {
             .find(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail"))
             .unwrap();
         assert!(tram_rail.property("base_height_m").unwrap().as_f64().unwrap() < 0.05);
+
+        // 4. Rail-road grade crossing emits full 3D signal mast assembly (base, post, head, lamps, crossbuck)
+        let mut xnet = StreetNetwork::blank();
+        let mut xbounds = GPSBounds::new();
+        xbounds.update(LonLat::new(-122.34, 47.62));
+        xbounds.update(LonLat::new(-122.33, 47.63));
+        xnet.gps_bounds = xbounds;
+        let ic = xnet.insert_intersection(
+            Vec::new(),
+            Pt2D::new(30.0, 30.0),
+            IntersectionKind::Intersection,
+            IntersectionControl::Uncontrolled,
+        );
+        let iw = xnet.insert_intersection(Vec::new(), Pt2D::new(10.0, 30.0), IntersectionKind::MapEdge, IntersectionControl::Uncontrolled);
+        let ie = xnet.insert_intersection(Vec::new(), Pt2D::new(50.0, 30.0), IntersectionKind::MapEdge, IntersectionControl::Uncontrolled);
+        let ino = xnet.insert_intersection(Vec::new(), Pt2D::new(30.0, 10.0), IntersectionKind::MapEdge, IntersectionControl::Uncontrolled);
+        let iso = xnet.insert_intersection(Vec::new(), Pt2D::new(30.0, 50.0), IntersectionKind::MapEdge, IntersectionControl::Uncontrolled);
+
+        let mut xrail_tags = Tags::empty();
+        xrail_tags.insert("railway", "light_rail");
+        for (a, b, pa, pb) in [
+            (iw, ic, Pt2D::new(10.0, 30.0), Pt2D::new(30.0, 30.0)),
+            (ic, ie, Pt2D::new(30.0, 30.0), Pt2D::new(50.0, 30.0)),
+        ] {
+            let rid = xnet.next_road_id();
+            xnet.insert_road(Road::new(rid, Vec::new(), a, b, PolyLine::must_new(vec![pa, pb]), xrail_tags.clone(), &MapConfig::default()));
+        }
+        let mut xroad_tags = Tags::empty();
+        xroad_tags.insert("highway", "secondary");
+        xroad_tags.insert("lanes", "2");
+        for (a, b, pa, pb) in [
+            (ino, ic, Pt2D::new(30.0, 10.0), Pt2D::new(30.0, 30.0)),
+            (ic, iso, Pt2D::new(30.0, 30.0), Pt2D::new(30.0, 50.0)),
+        ] {
+            let rid = xnet.next_road_id();
+            xnet.insert_road(Road::new(rid, Vec::new(), a, b, PolyLine::must_new(vec![pa, pb]), xroad_tags.clone(), &MapConfig::default()));
+        }
+        let xfeats = xnet.railway_features(&Filter::All, &opts).unwrap();
+        let xtypes: Vec<_> = xfeats
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(xtypes.contains(&"rail crossing base"));
+        assert!(xtypes.contains(&"rail crossing post"));
+        assert!(xtypes.contains(&"rail crossing head"));
+        assert!(xtypes.contains(&"rail crossing light"));
+        assert!(xtypes.contains(&"rail crossing crossbuck"));
     }
 
     #[test]
@@ -2814,7 +2867,7 @@ mod tests {
             is_station: true,
         });
 
-        // 1. CloseUp3D emits platform deck, tactile strips, shelter pillars, canopy, and stop marker
+        // 1. CloseUp3D emits platform deck, tactile strips, shelter pillars, benches, signage, canopy, and stop marker
         let feats_3d = net
             .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
             .unwrap();
@@ -2825,6 +2878,8 @@ mod tests {
         assert!(types_3d.contains(&"rail platform"));
         assert!(types_3d.contains(&"rail platform tactile"));
         assert!(types_3d.contains(&"rail platform pillar"));
+        assert!(types_3d.contains(&"rail platform bench"));
+        assert!(types_3d.contains(&"rail platform sign"));
         assert!(types_3d.contains(&"rail platform canopy"));
         assert!(types_3d.contains(&"rail stop marker"));
         for f in &feats_3d {
