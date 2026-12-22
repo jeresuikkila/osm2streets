@@ -48,9 +48,9 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&out_dir)?;
 
     println!(
-        "| Area | Rail Roads | Mode | Features | Polygons | Vertices | JSON KB | Features ms | Total ms |"
+        "| Area | Rail Roads | Mode | Features | Polygons | Vertices | JSON KB | Features ms | Ser ms | Total ms |"
     );
-    println!("|---|---:|---|---:|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|");
 
     for area in &areas {
         let src_dir = Path::new("tests/src").join(area);
@@ -151,9 +151,10 @@ fn main() -> Result<()> {
 
             let (polys, verts) = count_geojson_geometry(&gj)?;
             let kb = gj.len() as f64 / 1024.0;
+            let ser_ms = (total_ms - feat_ms).max(0.0);
 
             println!(
-                "| {area} | {rail_roads} | {label} | {feat_count} | {polys} | {verts} | {kb:.1} | {feat_ms:.3} | {total_ms:.3} |"
+                "| {area} | {rail_roads} | {label} | {feat_count} | {polys} | {verts} | {kb:.1} | {feat_ms:.3} | {ser_ms:.3} | {total_ms:.3} |"
             );
 
             if save_geojson {

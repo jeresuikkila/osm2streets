@@ -6,6 +6,7 @@ mod output;
 mod paint;
 mod railways;
 mod railways_3d;
+mod railways_geojson;
 mod railways_map_styles;
 pub use railways::{CartographicPattern, RailwayLod, RailwayRenderOptions, RailwayStyle};
 
