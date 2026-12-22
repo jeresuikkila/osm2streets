@@ -519,27 +519,34 @@ impl StreetNetwork {
             }
         }
 
-        for (road, kind) in embedded_candidates {
-            // Skip synthetic embedded-on-highway rails if an explicit separate `railway=*` way
-            // already overlaps this highway on the same layer (common in OSM where both the street
-            // tags `embedded_rails=tram` and a separate `railway=tram` way is mapped).
-            if has_nearby_explicit_railway(road, &explicit_rail_roads) {
-                continue;
-            }
-            if is_map_style {
-                super::railways_map_styles::render_map_style_embedded_highway(
-                    road,
-                    kind,
-                    gps,
-                    opts,
-                    &mut features,
-                );
-            } else {
-                render_embedded_rails_on_highway(road, kind, gps, opts, &mut features);
+        if !embedded_candidates.is_empty() {
+            let explicit_bboxes: Vec<ExplicitRailBbox<'_>> = explicit_rail_roads
+                .iter()
+                .map(|r| ExplicitRailBbox::new(r))
+                .collect();
+            for (road, kind) in embedded_candidates {
+                // Skip synthetic embedded-on-highway rails if an explicit separate `railway=*` way
+                // already overlaps this highway on the same layer (common in OSM where both the
+                // street tags `embedded_rails=tram` and a separate `railway=tram` way is mapped).
+                if has_nearby_explicit_railway(road, &explicit_bboxes) {
+                    continue;
+                }
+                if is_map_style {
+                    super::railways_map_styles::render_map_style_embedded_highway(
+                        road,
+                        kind,
+                        gps,
+                        opts,
+                        &mut features,
+                    );
+                } else {
+                    render_embedded_rails_on_highway(road, kind, gps, opts, &mut features);
+                }
             }
         }
 
-        if opts.draw_intersection_tracks || opts.draw_buffer_stops {
+        if opts.draw_intersection_tracks || opts.draw_buffer_stops || opts.draw_platforms_and_stops
+        {
             for intersection in filter.intersections(self) {
                 if is_map_style {
                     super::railways_map_styles::render_map_style_intersection(
@@ -563,20 +570,58 @@ impl StreetNetwork {
     }
 }
 
+struct ExplicitRailBbox<'a> {
+    road: &'a Road,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl<'a> ExplicitRailBbox<'a> {
+    fn new(road: &'a Road) -> Self {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in road.center_line.points() {
+            min_x = min_x.min(p.x());
+            min_y = min_y.min(p.y());
+            max_x = max_x.max(p.x());
+            max_y = max_y.max(p.y());
+        }
+        Self {
+            road,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
+    }
+}
+
 /// Returns true if any explicit `railway=*` road on the same layer passes within half the road's
-/// width (plus 2m margin) of `road`'s midpoint.
-fn has_nearby_explicit_railway(road: &Road, explicit_rails: &[&Road]) -> bool {
+/// width (plus 2m margin) of `road`'s midpoint. Uses an O(1) AABB pre-filter before segment checks.
+fn has_nearby_explicit_railway(road: &Road, explicit_rails: &[ExplicitRailBbox<'_>]) -> bool {
     if explicit_rails.is_empty() {
         return false;
     }
     let mid = road.center_line.middle();
-    let max_dist_sq = (road.half_width().inner_meters() + 2.0).powi(2);
+    let max_dist = road.half_width().inner_meters() + 2.0;
+    let max_dist_sq = max_dist * max_dist;
     for rail in explicit_rails {
-        if rail.layer != road.layer {
+        if rail.road.layer != road.layer {
+            continue;
+        }
+        if mid.x() < rail.min_x - max_dist
+            || mid.x() > rail.max_x + max_dist
+            || mid.y() < rail.min_y - max_dist
+            || mid.y() > rail.max_y + max_dist
+        {
             continue;
         }
         // Quick segment-to-point distance check.
-        for pair in rail.center_line.points().windows(2) {
+        for pair in rail.road.center_line.points().windows(2) {
             if point_to_segment_dist_sq(mid, pair[0], pair[1]) <= max_dist_sq {
                 return true;
             }
@@ -615,13 +660,21 @@ fn render_railway_road(
 
     // Parallel track centerlines (usually 1, or N when OSM tags `tracks=N` on a single way).
     let track_centers = compute_track_centers(&center, info);
+    let Some(center_spine) = RibbonSpine::from_polyline(&center) else {
+        return;
+    };
+    let track_spines: Vec<Option<RibbonSpine>> = if track_centers.len() == 1 {
+        vec![Some(center_spine.clone())]
+    } else {
+        track_centers.iter().map(RibbonSpine::from_polyline).collect()
+    };
 
     // 1. Track bed (ballast shoulders + ballast / paved streetcar bed / grass / concrete slab / bridge deck).
     let bed_width = track_bed_width(info, road, track_centers.len());
     let should_draw_bed = opts.draw_track_bed && (!info.embedded || opts.draw_embedded_track_bed);
     if should_draw_bed {
         if opts.draw_ballast_shoulders && info.surface == RailwaySurface::Ballast {
-            if let Some(ring) = polyline_ribbon_ring(&center, bed_width + 1.35, gps) {
+            if let Some(ring) = center_spine.centered_ring(bed_width + 1.35, gps) {
                 let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
                 f.set_property("type", "rail ballast shoulder");
                 out.push(f);
@@ -634,7 +687,7 @@ fn render_railway_road(
             RailwaySurface::ConcreteSlab => "rail bed concrete",
             RailwaySurface::BridgeDeck => "rail bridge deck",
         };
-        if let Some(ring) = polyline_ribbon_ring(&center, bed_width, gps) {
+        if let Some(ring) = center_spine.centered_ring(bed_width, gps) {
             let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
             f.set_property("type", bed_type);
             out.push(f);
@@ -642,12 +695,19 @@ fn render_railway_road(
         if info.surface == RailwaySurface::Grass
             && matches!(opts.lod, RailwayLod::High | RailwayLod::CloseUp3D)
         {
-            super::railways_3d::append_grass_borders(&center, bed_width, gps, opts, out);
+            super::railways_3d::append_grass_borders(&center_spine, bed_width, gps, opts, out);
         }
     }
 
     if opts.draw_bridge_parapets && info.is_bridge && !info.embedded {
-        super::railways_3d::append_bridge_parapets(&center, bed_width, gps, opts, out);
+        super::railways_3d::append_bridge_parapets(
+            &center,
+            &center_spine,
+            bed_width,
+            gps,
+            opts,
+            out,
+        );
     }
 
     // 2. Sleepers / ties (plus single-pass rail tie-plate fasteners when enabled).
@@ -703,8 +763,8 @@ fn render_railway_road(
                     _ => 0.65,
                 };
                 let mut rail_polys = Vec::new();
-                for track in &track_centers {
-                    if let Some(ring) = polyline_ribbon_ring(track, low_width, gps) {
+                for spine in track_spines.iter().flatten() {
+                    if let Some(ring) = spine.centered_ring(low_width, gps) {
                         rail_polys.push(vec![ring]);
                     }
                 }
@@ -713,8 +773,8 @@ fn render_railway_road(
             RailwayLod::Medium | RailwayLod::High | RailwayLod::CloseUp3D => {
                 if info.kind == RailwayKind::Monorail {
                     let mut beam_polys = Vec::new();
-                    for track in &track_centers {
-                        if let Some(ring) = polyline_ribbon_ring(track, info.gauge_meters, gps) {
+                    for spine in track_spines.iter().flatten() {
+                        if let Some(ring) = spine.centered_ring(info.gauge_meters, gps) {
                             beam_polys.push(vec![ring]);
                         }
                     }
@@ -726,7 +786,7 @@ fn render_railway_road(
                     // Flush stone/concrete header aprons flanking embedded streetcar tracks.
                     if opts.draw_tram_aprons && info.embedded {
                         super::railways_3d::append_tram_aprons(
-                            &track_centers,
+                            &track_spines,
                             half_gauge,
                             rail_w,
                             gps,
@@ -740,10 +800,10 @@ fn render_railway_road(
                         let groove_w = rail_w + 0.14;
                         let groove_off = (half_gauge - 0.03).max(0.05);
                         let mut groove_polys = Vec::new();
-                        for track in &track_centers {
+                        for spine in track_spines.iter().flatten() {
                             for side in [-1.0, 1.0] {
                                 if let Some(ring) =
-                                    offset_ribbon_ring(track, side * groove_off, groove_w, gps)
+                                    spine.offset_ring(side * groove_off, groove_w, gps)
                                 {
                                     groove_polys.push(vec![ring]);
                                 }
@@ -762,15 +822,15 @@ fn render_railway_road(
                     let foot_w = rail_w + 0.10;
                     let mut rail_base_polys = Vec::new();
                     let mut rail_polys = Vec::new();
-                    for track in &track_centers {
+                    for spine in track_spines.iter().flatten() {
                         for side in [-1.0, 1.0] {
                             let off = side * half_gauge;
                             if draw_foot {
-                                if let Some(ring) = offset_ribbon_ring(track, off, foot_w, gps) {
+                                if let Some(ring) = spine.offset_ring(off, foot_w, gps) {
                                     rail_base_polys.push(vec![ring]);
                                 }
                             }
-                            if let Some(ring) = offset_ribbon_ring(track, off, rail_w, gps) {
+                            if let Some(ring) = spine.offset_ring(off, rail_w, gps) {
                                 rail_polys.push(vec![ring]);
                             }
                         }
@@ -789,8 +849,8 @@ fn render_railway_road(
                     if opts.draw_electrification {
                         if info.kind == RailwayKind::Funicular {
                             let mut cable_polys = Vec::new();
-                            for track in &track_centers {
-                                if let Some(ring) = polyline_ribbon_ring(track, 0.08, gps) {
+                            for spine in track_spines.iter().flatten() {
+                                if let Some(ring) = spine.centered_ring(0.08, gps) {
                                     cable_polys.push(vec![ring]);
                                 }
                             }
@@ -805,8 +865,8 @@ fn render_railway_road(
                             Some(RailwayElectrification::ThirdRail) => {
                                 let off = half_gauge + 0.40;
                                 let mut third_polys = Vec::new();
-                                for track in &track_centers {
-                                    if let Some(ring) = offset_ribbon_ring(track, off, 0.12, gps) {
+                                for spine in track_spines.iter().flatten() {
+                                    if let Some(ring) = spine.offset_ring(off, 0.12, gps) {
                                         third_polys.push(vec![ring]);
                                     }
                                 }
@@ -820,11 +880,11 @@ fn render_railway_road(
                             Some(RailwayElectrification::FourthRail) => {
                                 let off = half_gauge + 0.40;
                                 let mut third_polys = Vec::new();
-                                for track in &track_centers {
-                                    if let Some(ring) = offset_ribbon_ring(track, off, 0.12, gps) {
+                                for spine in track_spines.iter().flatten() {
+                                    if let Some(ring) = spine.offset_ring(off, 0.12, gps) {
                                         third_polys.push(vec![ring]);
                                     }
-                                    if let Some(ring) = polyline_ribbon_ring(track, 0.10, gps) {
+                                    if let Some(ring) = spine.centered_ring(0.10, gps) {
                                         third_polys.push(vec![ring]);
                                     }
                                 }
@@ -847,7 +907,7 @@ fn render_railway_road(
     if opts.draw_catenary && super::railways_3d::has_overhead_catenary(info) {
         super::railways_3d::append_catenary_features(
             &center,
-            &track_centers,
+            &track_spines,
             bed_width,
             info,
             gps,
@@ -922,12 +982,19 @@ fn render_embedded_rails_on_highway(
     let gauge = kind.default_gauge_meters();
     let half_gauge = gauge / 2.0;
 
+    let lane_spines: Vec<Option<RibbonSpine>> = chosen_lanes
+        .iter()
+        .map(|lane_pl| {
+            let pl = maybe_simplify(lane_pl, opts.simplify_tolerance_meters);
+            RibbonSpine::from_polyline(&pl)
+        })
+        .collect();
+
     match opts.lod {
         RailwayLod::Low => {
             let mut polys = Vec::new();
-            for lane_pl in chosen_lanes {
-                let pl = maybe_simplify(lane_pl, opts.simplify_tolerance_meters);
-                if let Some(ring) = polyline_ribbon_ring(&pl, 0.45, gps) {
+            for spine in lane_spines.iter().flatten() {
+                if let Some(ring) = spine.centered_ring(0.45, gps) {
                     polys.push(vec![ring]);
                 }
             }
@@ -935,14 +1002,10 @@ fn render_embedded_rails_on_highway(
         }
         RailwayLod::Medium | RailwayLod::High | RailwayLod::CloseUp3D => {
             let rail_w = rail_head_width(kind, opts.lod);
-            let simplified_lanes: Vec<PolyLine> = chosen_lanes
-                .iter()
-                .map(|lane_pl| maybe_simplify(lane_pl, opts.simplify_tolerance_meters))
-                .collect();
 
             if opts.draw_tram_aprons {
                 super::railways_3d::append_tram_aprons(
-                    &simplified_lanes,
+                    &lane_spines,
                     half_gauge,
                     rail_w,
                     gps,
@@ -957,11 +1020,10 @@ fn render_embedded_rails_on_highway(
             let draw_wire =
                 opts.draw_catenary && matches!(kind, RailwayKind::Tram | RailwayKind::LightRail);
 
-            for pl in &simplified_lanes {
+            for spine in lane_spines.iter().flatten() {
                 for side in [-1.0, 1.0] {
                     if opts.draw_tram_grooves {
-                        if let Some(ring) = offset_ribbon_ring(
-                            pl,
+                        if let Some(ring) = spine.offset_ring(
                             side * (half_gauge - 0.03).max(0.05),
                             rail_w + 0.14,
                             gps,
@@ -969,12 +1031,12 @@ fn render_embedded_rails_on_highway(
                             groove_polys.push(vec![ring]);
                         }
                     }
-                    if let Some(ring) = offset_ribbon_ring(pl, side * half_gauge, rail_w, gps) {
+                    if let Some(ring) = spine.offset_ring(side * half_gauge, rail_w, gps) {
                         rail_polys.push(vec![ring]);
                     }
                 }
                 if draw_wire {
-                    if let Some(ring) = polyline_ribbon_ring(pl, 0.055, gps) {
+                    if let Some(ring) = spine.centered_ring(0.055, gps) {
                         wire_polys.push(vec![ring]);
                     }
                 }
@@ -1136,80 +1198,102 @@ pub(super) fn safe_shift(pl: &PolyLine, offset_meters: f64) -> Option<PolyLine> 
     None
 }
 
-/// Fast O(V), zero-trigonometry, zero-triangulation mitered ribbon ring at lateral `offset_meters`
-/// (positive = right of travel direction) with total width `width_meters`, emitted directly in GPS.
-/// Avoids `PolyLine::shift_left/right` allocations and `earcutr` fallbacks even on dense curves.
-pub(super) fn offset_ribbon_ring(
-    pl: &PolyLine,
-    offset_meters: f64,
-    width_meters: f64,
-    gps: &GpsProjector,
-) -> Option<Vec<Vec<f64>>> {
-    let pts = pl.points();
-    if pts.len() < 2 || width_meters <= 0.0 {
-        return None;
-    }
+/// Precomputed polyline centerline with deduplicated vertices and clamped miter normals.
+/// Computing the spine once per track lets all parallel strips (ballast, shoulders, parapets,
+/// aprons, grooves, rail feet, rail heads, 3rd rail, catenary wire, map halos) emit directly in
+/// GPS coordinates without repeating `hypot`/`sqrt` or allocating temporary normal buffers.
+#[derive(Clone)]
+pub(super) struct RibbonSpine {
+    clean_pts: Vec<Pt2D>,
+    miters: Vec<(f64, f64)>,
+}
 
-    // Collect non-degenerate segment unit normals (-uy, ux) = right-hand normal in geom coords.
-    let mut seg_normals: Vec<(f64, f64)> = Vec::with_capacity(pts.len() - 1);
-    let mut clean_pts: Vec<Pt2D> = Vec::with_capacity(pts.len());
-    clean_pts.push(pts[0]);
-    for &p in &pts[1..] {
-        let prev = *clean_pts.last().unwrap();
-        let dx = p.x() - prev.x();
-        let dy = p.y() - prev.y();
-        let len = dx.hypot(dy);
-        if len > 1e-5 {
-            seg_normals.push((-dy / len, dx / len));
-            clean_pts.push(p);
+impl RibbonSpine {
+    pub(super) fn from_polyline(pl: &PolyLine) -> Option<Self> {
+        let pts = pl.points();
+        if pts.len() < 2 {
+            return None;
         }
-    }
-    let n = clean_pts.len();
-    if n < 2 || seg_normals.is_empty() {
-        return None;
+        let mut seg_normals: Vec<(f64, f64)> = Vec::with_capacity(pts.len() - 1);
+        let mut clean_pts: Vec<Pt2D> = Vec::with_capacity(pts.len());
+        clean_pts.push(pts[0]);
+        for &p in &pts[1..] {
+            let prev = *clean_pts.last().unwrap();
+            let dx = p.x() - prev.x();
+            let dy = p.y() - prev.y();
+            let len = dx.hypot(dy);
+            if len > 1e-5 {
+                seg_normals.push((-dy / len, dx / len));
+                clean_pts.push(p);
+            }
+        }
+        let n = clean_pts.len();
+        if n < 2 || seg_normals.is_empty() {
+            return None;
+        }
+
+        let mut miters: Vec<(f64, f64)> = Vec::with_capacity(n);
+        miters.push(seg_normals[0]);
+        for i in 1..(n - 1) {
+            let n0 = seg_normals[i - 1];
+            let n1 = seg_normals[i];
+            let dot = n0.0 * n1.0 + n0.1 * n1.1;
+            let bx = n0.0 + n1.0;
+            let by = n0.1 + n1.1;
+            let b_sq = bx * bx + by * by;
+            if b_sq < 1e-6 {
+                miters.push(n1);
+            } else {
+                // Exact miter vector is (n0 + n1) / (1 + dot); clamp length to <= 2.0 to prevent spikes.
+                let denom = (1.0 + dot).max(0.5 * b_sq.sqrt());
+                miters.push((bx / denom, by / denom));
+            }
+        }
+        miters.push(*seg_normals.last().unwrap());
+
+        Some(Self { clean_pts, miters })
     }
 
-    let d_left = offset_meters - width_meters * 0.5;
-    let d_right = offset_meters + width_meters * 0.5;
+    pub(super) fn offset_ring(
+        &self,
+        offset_meters: f64,
+        width_meters: f64,
+        gps: &GpsProjector,
+    ) -> Option<Vec<Vec<f64>>> {
+        if width_meters <= 0.0 || self.clean_pts.len() < 2 {
+            return None;
+        }
+        let n = self.clean_pts.len();
+        let d_left = offset_meters - width_meters * 0.5;
+        let d_right = offset_meters + width_meters * 0.5;
 
-    // Precompute clamped miter normal at each vertex once, then emit left forward + right reverse.
-    let mut miters: Vec<(f64, f64)> = Vec::with_capacity(n);
-    miters.push(seg_normals[0]);
-    for i in 1..(n - 1) {
-        let n0 = seg_normals[i - 1];
-        let n1 = seg_normals[i];
-        let dot = n0.0 * n1.0 + n0.1 * n1.1;
-        let bx = n0.0 + n1.0;
-        let by = n0.1 + n1.1;
-        let b_sq = bx * bx + by * by;
-        if b_sq < 1e-6 {
-            miters.push(n1);
+        let mut ring = Vec::with_capacity(n * 2 + 1);
+        for i in 0..n {
+            let p = self.clean_pts[i];
+            let (mx, my) = self.miters[i];
+            ring.push(gps.project_vec(p.x() + mx * d_left, p.y() + my * d_left));
+        }
+        for i in (0..n).rev() {
+            let p = self.clean_pts[i];
+            let (mx, my) = self.miters[i];
+            ring.push(gps.project_vec(p.x() + mx * d_right, p.y() + my * d_right));
+        }
+        if let Some(first) = ring.first().cloned() {
+            ring.push(first);
+        }
+        if ring.len() >= 4 {
+            Some(ring)
         } else {
-            // Exact miter vector is (n0 + n1) / (1 + dot); clamp length to <= 2.0 to prevent spikes.
-            let denom = (1.0 + dot).max(0.5 * b_sq.sqrt());
-            miters.push((bx / denom, by / denom));
+            None
         }
     }
-    miters.push(*seg_normals.last().unwrap());
 
-    let mut ring = Vec::with_capacity(n * 2 + 1);
-    for i in 0..n {
-        let p = clean_pts[i];
-        let (mx, my) = miters[i];
-        ring.push(gps.project_vec(p.x() + mx * d_left, p.y() + my * d_left));
-    }
-    for i in (0..n).rev() {
-        let p = clean_pts[i];
-        let (mx, my) = miters[i];
-        ring.push(gps.project_vec(p.x() + mx * d_right, p.y() + my * d_right));
-    }
-    if let Some(first) = ring.first().cloned() {
-        ring.push(first);
-    }
-    if ring.len() >= 4 {
-        Some(ring)
-    } else {
-        None
+    pub(super) fn centered_ring(
+        &self,
+        width_meters: f64,
+        gps: &GpsProjector,
+    ) -> Option<Vec<Vec<f64>>> {
+        self.offset_ring(0.0, width_meters, gps)
     }
 }
 
@@ -1219,7 +1303,7 @@ pub(super) fn polyline_ribbon_ring(
     width_meters: f64,
     gps: &GpsProjector,
 ) -> Option<Vec<Vec<f64>>> {
-    offset_ribbon_ring(pl, 0.0, width_meters, gps)
+    RibbonSpine::from_polyline(pl)?.centered_ring(width_meters, gps)
 }
 
 /// Generates oriented rectangular sleeper rings directly in GPS coordinates in a single O(V + S)
@@ -1382,12 +1466,26 @@ fn render_railway_intersection(
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
-    // Fast zero-allocation exit for non-railway intersections (95%+ of a typical city).
-    if !intersection
+    // Fast zero-allocation exit for non-railway & non-platform intersections (95%+ of a typical city).
+    let has_rail = intersection
         .roads
         .iter()
-        .any(|r| streets.roads[r].railway.is_some())
-    {
+        .any(|r| streets.roads[r].railway.is_some());
+    if !has_rail {
+        if opts.draw_platforms_and_stops
+            && intersection
+                .roads
+                .iter()
+                .any(|r| streets.roads[r].railway_platform.is_some())
+        {
+            super::railways_3d::render_platform_intersection(
+                streets,
+                intersection,
+                gps,
+                opts,
+                out,
+            );
+        }
         return;
     }
 
@@ -1443,19 +1541,7 @@ fn render_railway_intersection(
                     out.push(f);
                 }
             }
-            let mut stop_polys = Vec::new();
-            let stop_len = primary_info.gauge_meters + 0.45;
-            let stop_thick = 0.42;
-            for &(pt, (ux, uy)) in &arms[0].tracks {
-                let ring = oriented_rect_ring(pt, ux, uy, stop_len, stop_thick, gps);
-                stop_polys.push(vec![ring]);
-            }
-            push_polygons(
-                out,
-                stop_polys,
-                "rail buffer stop",
-                opts.batch_multi_polygons,
-            );
+            super::railways_3d::append_buffer_stops(&arms[0], gps, opts, out);
             stamp_intersection_props(
                 &mut out[first_idx..],
                 intersection.id.0,
@@ -1523,12 +1609,16 @@ fn render_railway_intersection(
     let mut rail_polys = Vec::new();
     let mut guard_polys = Vec::new();
     let mut frog_polys = Vec::new();
+    let mut switch_box_polys = Vec::new();
+    let mut switch_rod_polys = Vec::new();
     let mut rail_low_polys = Vec::new();
     let mut beam_polys = Vec::new();
     let mut third_rail_polys = Vec::new();
     let mut cable_polys = Vec::new();
     let mut wire_polys = Vec::new();
     let mut crossing_post_polys = Vec::new();
+    let mut portal_pier_polys = Vec::new();
+    let mut portal_lintel_polys = Vec::new();
 
     let need_switch_details = opts.draw_switch_details
         && is_switch
@@ -1553,6 +1643,9 @@ fn render_railway_intersection(
             let Some(curve) = build_connector_polyline(pa, da, pb, out_dir, opts.lod) else {
                 continue;
             };
+            let Some(curve_spine) = RibbonSpine::from_polyline(&curve) else {
+                continue;
+            };
 
             // Rail-road or pedestrian level crossing deck panel (flush concrete/timber flangeway pad).
             if has_non_rail
@@ -1561,7 +1654,7 @@ fn render_railway_intersection(
                 && info.kind != RailwayKind::Monorail
             {
                 let deck_w = info.gauge_meters + 0.90;
-                if let Some(ring) = polyline_ribbon_ring(&curve, deck_w, gps) {
+                if let Some(ring) = curve_spine.centered_ring(deck_w, gps) {
                     crossing_deck_polys.push(vec![ring]);
                 }
                 // On pedestrian crossings, add safety-yellow tactile warning strips along both
@@ -1571,7 +1664,7 @@ fn render_railway_intersection(
                     let tactile_off = deck_w * 0.5 - tactile_w * 0.55;
                     for side in [-1.0, 1.0] {
                         if let Some(ring) =
-                            offset_ribbon_ring(&curve, side * tactile_off, tactile_w, gps)
+                            curve_spine.offset_ring(side * tactile_off, tactile_w, gps)
                         {
                             crossing_tactile_polys.push(vec![ring]);
                         }
@@ -1608,7 +1701,7 @@ fn render_railway_intersection(
             }
 
             if opts.draw_catenary && super::railways_3d::has_overhead_catenary(info) {
-                if let Some(ring) = polyline_ribbon_ring(&curve, 0.055, gps) {
+                if let Some(ring) = curve_spine.centered_ring(0.055, gps) {
                     wire_polys.push(vec![ring]);
                 }
             }
@@ -1626,13 +1719,13 @@ fn render_railway_intersection(
                         RailwayKind::Rail | RailwayKind::Preserved => 0.75,
                         _ => 0.65,
                     };
-                    if let Some(ring) = polyline_ribbon_ring(&curve, low_width, gps) {
+                    if let Some(ring) = curve_spine.centered_ring(low_width, gps) {
                         rail_low_polys.push(vec![ring]);
                     }
                 }
                 RailwayLod::Medium | RailwayLod::High | RailwayLod::CloseUp3D => {
                     if info.kind == RailwayKind::Monorail {
-                        if let Some(ring) = polyline_ribbon_ring(&curve, info.gauge_meters, gps) {
+                        if let Some(ring) = curve_spine.centered_ring(info.gauge_meters, gps) {
                             beam_polys.push(vec![ring]);
                         }
                     } else {
@@ -1645,7 +1738,7 @@ fn render_railway_intersection(
                             let apron_off = half_gauge + rail_w * 0.5 + apron_w * 0.5 + 0.04;
                             for side in [-1.0, 1.0] {
                                 if let Some(ring) =
-                                    offset_ribbon_ring(&curve, side * apron_off, apron_w, gps)
+                                    curve_spine.offset_ring(side * apron_off, apron_w, gps)
                                 {
                                     apron_polys.push(vec![ring]);
                                 }
@@ -1658,7 +1751,7 @@ fn render_railway_intersection(
                             let groove_off = (half_gauge - 0.03).max(0.05);
                             for side in [-1.0, 1.0] {
                                 if let Some(ring) =
-                                    offset_ribbon_ring(&curve, side * groove_off, groove_w, gps)
+                                    curve_spine.offset_ring(side * groove_off, groove_w, gps)
                                 {
                                     groove_polys.push(vec![ring]);
                                 }
@@ -1671,11 +1764,11 @@ fn render_railway_intersection(
                         for side in [-1.0, 1.0] {
                             let off = side * half_gauge;
                             if draw_foot {
-                                if let Some(ring) = offset_ribbon_ring(&curve, off, foot_w, gps) {
+                                if let Some(ring) = curve_spine.offset_ring(off, foot_w, gps) {
                                     rail_base_polys.push(vec![ring]);
                                 }
                             }
-                            if let Some(ring) = offset_ribbon_ring(&curve, off, rail_w, gps) {
+                            if let Some(ring) = curve_spine.offset_ring(off, rail_w, gps) {
                                 rail_polys.push(vec![ring]);
                             }
                         }
@@ -1684,25 +1777,25 @@ fn render_railway_intersection(
                         // at switches/turnouts and level crossings just like real railways).
                         if opts.draw_electrification && is_pure_rail && !is_switch {
                             if info.kind == RailwayKind::Funicular {
-                                if let Some(ring) = polyline_ribbon_ring(&curve, 0.08, gps) {
+                                if let Some(ring) = curve_spine.centered_ring(0.08, gps) {
                                     cable_polys.push(vec![ring]);
                                 }
                             }
                             match info.electrification {
                                 Some(RailwayElectrification::ThirdRail) => {
                                     if let Some(ring) =
-                                        offset_ribbon_ring(&curve, half_gauge + 0.40, 0.12, gps)
+                                        curve_spine.offset_ring(half_gauge + 0.40, 0.12, gps)
                                     {
                                         third_rail_polys.push(vec![ring]);
                                     }
                                 }
                                 Some(RailwayElectrification::FourthRail) => {
                                     if let Some(ring) =
-                                        offset_ribbon_ring(&curve, half_gauge + 0.40, 0.12, gps)
+                                        curve_spine.offset_ring(half_gauge + 0.40, 0.12, gps)
                                     {
                                         third_rail_polys.push(vec![ring]);
                                     }
-                                    if let Some(ring) = polyline_ribbon_ring(&curve, 0.10, gps) {
+                                    if let Some(ring) = curve_spine.centered_ring(0.10, gps) {
                                         third_rail_polys.push(vec![ring]);
                                     }
                                 }
@@ -1728,6 +1821,17 @@ fn render_railway_intersection(
             gps,
             &mut guard_polys,
             &mut frog_polys,
+            &mut switch_box_polys,
+            &mut switch_rod_polys,
+        );
+    }
+
+    if opts.include_tunnels && opts.lod == RailwayLod::CloseUp3D && is_pure_rail {
+        super::railways_3d::append_tunnel_portals(
+            &arms,
+            gps,
+            &mut portal_pier_polys,
+            &mut portal_lintel_polys,
         );
     }
 
@@ -1780,6 +1884,18 @@ fn render_railway_intersection(
     );
     push_polygons(
         out,
+        switch_rod_polys,
+        "rail switch rod",
+        opts.batch_multi_polygons,
+    );
+    push_polygons(
+        out,
+        switch_box_polys,
+        "rail switch box",
+        opts.batch_multi_polygons,
+    );
+    push_polygons(
+        out,
         third_rail_polys,
         "third rail",
         opts.batch_multi_polygons,
@@ -1794,6 +1910,18 @@ fn render_railway_intersection(
         out,
         crossing_post_polys,
         "rail crossing post",
+        opts.batch_multi_polygons,
+    );
+    push_polygons(
+        out,
+        portal_pier_polys,
+        "rail tunnel portal pier",
+        opts.batch_multi_polygons,
+    );
+    push_polygons(
+        out,
+        portal_lintel_polys,
+        "rail tunnel portal lintel",
         opts.batch_multi_polygons,
     );
     push_polygons(out, wire_polys, "catenary wire", opts.batch_multi_polygons);
@@ -2152,8 +2280,8 @@ mod tests {
         assert_eq!(low.len(), 2);
         // Medium: ballast + sleepers (batched) + rails (batched)
         assert_eq!(med.len(), 3);
-        // High: ballast + sleepers (batched) + rails (batched) + third rail + 2*(terminus bed + buffer stop)
-        assert_eq!(high.len(), 8);
+        // High: ballast + sleepers (batched) + rails (batched) + third rail + 2*(terminus bed + buffer frame + buffer stop)
+        assert_eq!(high.len(), 10);
         // Turning off buffer stops returns to 4 features
         let mut no_stops = RailwayRenderOptions::for_lod(RailwayLod::High);
         no_stops.draw_buffer_stops = false;
@@ -2622,5 +2750,55 @@ mod tests {
         let mut no_plat = RailwayRenderOptions::world_3d();
         no_plat.draw_platforms_and_stops = false;
         assert!(net.railway_features(&Filter::All, &no_plat).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_ribbon_spine_and_3d_structures() {
+        // 1. Viaduct bridge at CloseUp3D emits both parapets and architectural pilasters
+        let mut bridge_tags = Tags::empty();
+        bridge_tags.insert("railway", "rail");
+        bridge_tags.insert("bridge", "yes");
+        let bridge_net = make_single_road_network(bridge_tags, 40.0);
+        let bridge_feats = bridge_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        let bridge_types: Vec<_> = bridge_feats
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(bridge_types.contains(&"rail bridge parapet"));
+        assert!(bridge_types.contains(&"rail bridge pilaster"));
+
+        // 2. Non-MapEdge platform terminus emits a concrete ramp cap (no dark asphalt stub)
+        let mut plat_tags = Tags::empty();
+        plat_tags.insert("highway", "footway");
+        plat_tags.insert("railway", "platform");
+        plat_tags.insert("light_rail", "yes");
+        let mut plat_net = make_single_road_network(plat_tags, 30.0);
+        let dst = plat_net.roads.values().next().unwrap().dst_i;
+        plat_net.intersections.get_mut(&dst).unwrap().kind = IntersectionKind::Terminus;
+        let plat_feats = plat_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        assert!(plat_feats
+            .iter()
+            .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail platform ramp")));
+
+        // 3. Non-MapEdge railway terminus at CloseUp3D emits buffer frame, red beam, and pads
+        let mut term_tags = Tags::empty();
+        term_tags.insert("railway", "subway");
+        let mut term_net = make_single_road_network(term_tags, 30.0);
+        let dst_r = term_net.roads.values().next().unwrap().dst_i;
+        term_net.intersections.get_mut(&dst_r).unwrap().kind = IntersectionKind::Terminus;
+        let term_feats = term_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        let term_types: Vec<_> = term_feats
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(term_types.contains(&"rail buffer frame"));
+        assert!(term_types.contains(&"rail buffer stop"));
+        assert!(term_types.contains(&"rail buffer pad"));
     }
 }

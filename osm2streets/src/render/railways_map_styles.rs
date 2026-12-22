@@ -3,9 +3,9 @@ use geom::{PolyLine, Pt2D};
 
 use super::railways::{
     append_sleeper_rings, build_connector_polyline, compute_track_centers, match_arm_tracks,
-    maybe_simplify, offset_ribbon_ring, pair_railway_arms, polyline_ribbon_ring, push_polygons,
+    maybe_simplify, pair_railway_arms, polyline_ribbon_ring, push_polygons,
     stamp_intersection_props, CartographicPattern, GpsProjector, RailArm, RailwayLod,
-    RailwayRenderOptions, RailwayStyle,
+    RailwayRenderOptions, RailwayStyle, RibbonSpine,
 };
 use crate::railway::{RailwayInfo, RailwayKind};
 use crate::{Intersection, LaneType, Road, StreetNetwork};
@@ -198,14 +198,28 @@ pub(super) fn render_map_style_intersection(
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
-    if !opts.draw_intersection_tracks {
-        return;
-    }
-    if !intersection
+    let has_rail = intersection
         .roads
         .iter()
-        .any(|r| streets.roads[r].railway.is_some())
-    {
+        .any(|r| streets.roads[r].railway.is_some());
+    if !has_rail {
+        if opts.draw_platforms_and_stops
+            && intersection
+                .roads
+                .iter()
+                .any(|r| streets.roads[r].railway_platform.is_some())
+        {
+            super::railways_3d::render_platform_intersection(
+                streets,
+                intersection,
+                gps,
+                opts,
+                out,
+            );
+        }
+        return;
+    }
+    if !opts.draw_intersection_tracks {
         return;
     }
 
@@ -366,35 +380,40 @@ fn emit_cartographic_track(
     // Streetcars get a refined, non-cluttering cartographic treatment over streets.
     if kind == RailwayKind::Tram {
         match opts.cartographic_pattern {
-            CartographicPattern::AlternatingDash => match opts.lod {
-                RailwayLod::Low => {
-                    if let Some(ring) = polyline_ribbon_ring(track, 0.78, gps) {
-                        b.tram_casings.push(vec![ring]);
-                    }
-                    if let Some(ring) = polyline_ribbon_ring(track, 0.42, gps) {
-                        b.tram_lines.push(vec![ring]);
-                    }
-                }
-                RailwayLod::Medium => {
-                    if let Some(ring) = polyline_ribbon_ring(track, 0.70, gps) {
-                        b.tram_casings.push(vec![ring]);
-                    }
-                    if let Some(ring) = polyline_ribbon_ring(track, 0.34, gps) {
-                        b.tram_lines.push(vec![ring]);
-                    }
-                }
-                RailwayLod::High | RailwayLod::CloseUp3D => {
-                    // Sleek dual cartographic streetcar lines inside a delicate casing halo.
-                    if let Some(ring) = polyline_ribbon_ring(track, 1.35, gps) {
-                        b.tram_casings.push(vec![ring]);
-                    }
-                    for side in [-1.0, 1.0] {
-                        if let Some(ring) = offset_ribbon_ring(track, side * 0.42, 0.22, gps) {
+            CartographicPattern::AlternatingDash => {
+                let Some(spine) = RibbonSpine::from_polyline(track) else {
+                    return;
+                };
+                match opts.lod {
+                    RailwayLod::Low => {
+                        if let Some(ring) = spine.centered_ring(0.78, gps) {
+                            b.tram_casings.push(vec![ring]);
+                        }
+                        if let Some(ring) = spine.centered_ring(0.42, gps) {
                             b.tram_lines.push(vec![ring]);
                         }
                     }
+                    RailwayLod::Medium => {
+                        if let Some(ring) = spine.centered_ring(0.70, gps) {
+                            b.tram_casings.push(vec![ring]);
+                        }
+                        if let Some(ring) = spine.centered_ring(0.34, gps) {
+                            b.tram_lines.push(vec![ring]);
+                        }
+                    }
+                    RailwayLod::High | RailwayLod::CloseUp3D => {
+                        // Sleek dual cartographic streetcar lines inside a delicate casing halo.
+                        if let Some(ring) = spine.centered_ring(1.35, gps) {
+                            b.tram_casings.push(vec![ring]);
+                        }
+                        for side in [-1.0, 1.0] {
+                            if let Some(ring) = spine.offset_ring(side * 0.42, 0.22, gps) {
+                                b.tram_lines.push(vec![ring]);
+                            }
+                        }
+                    }
                 }
-            },
+            }
             CartographicPattern::CrossTicks => {
                 let (spine_w, tick_spacing, tick_len, tick_w) = match opts.lod {
                     RailwayLod::Low => (0.42, 6.0, 1.25, 0.26),
@@ -485,10 +504,13 @@ fn emit_transit_map_track(
         return;
     }
 
-    if let Some(ring) = polyline_ribbon_ring(track, halo_w, gps) {
+    let Some(spine) = RibbonSpine::from_polyline(track) else {
+        return;
+    };
+    if let Some(ring) = spine.centered_ring(halo_w, gps) {
         b.transit_halos.push(vec![ring]);
     }
-    if let Some(ring) = polyline_ribbon_ring(track, line_w, gps) {
+    if let Some(ring) = spine.centered_ring(line_w, gps) {
         b.transit_lines.push(vec![ring]);
     }
     // At High/CloseUp3D LOD, add a delicate crisp inner stripe so zoomed-in map views stay refined.
@@ -496,7 +518,7 @@ fn emit_transit_map_track(
         let hi_w = (line_w * 0.28).max(0.12);
         if kind == RailwayKind::Rail || kind == RailwayKind::Preserved {
             append_dash_rings(track, 2.8, 2.8, hi_w, gps, b.transit_highlights);
-        } else if let Some(ring) = polyline_ribbon_ring(track, hi_w, gps) {
+        } else if let Some(ring) = spine.centered_ring(hi_w, gps) {
             b.transit_highlights.push(vec![ring]);
         }
     }

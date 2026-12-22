@@ -2,13 +2,13 @@ use geojson::{Feature, Geometry, Value as GeoValue};
 use geom::{PolyLine, Pt2D};
 
 use super::railways::{
-    maybe_simplify, offset_ribbon_ring, oriented_rect_ring, polyline_ribbon_ring, push_polygons,
-    GpsProjector, RailArm, RailwayLod, RailwayRenderOptions, RailwayStyle,
+    maybe_simplify, oriented_rect_ring, polyline_ribbon_ring, push_polygons, GpsProjector, RailArm,
+    RailwayLod, RailwayRenderOptions, RailwayStyle, RibbonSpine,
 };
 use crate::railway::{
     RailwayElectrification, RailwayInfo, RailwayKind, RailwayPlatformInfo, RailwayStop,
 };
-use crate::Road;
+use crate::{Intersection, IntersectionKind, LaneType, Road, StreetNetwork};
 
 /// Returns true if a track should display overhead catenary contact wire / support structures.
 pub(super) fn has_overhead_catenary(info: &RailwayInfo) -> bool {
@@ -138,7 +138,7 @@ pub(super) fn append_sleeper_and_fastener_rings(
 
 /// Appends flush granite/concrete header stone aprons flanking embedded streetcar rails.
 pub(super) fn append_tram_aprons(
-    tracks: &[PolyLine],
+    track_spines: &[Option<RibbonSpine>],
     half_gauge: f64,
     rail_w: f64,
     proj: &GpsProjector,
@@ -148,9 +148,9 @@ pub(super) fn append_tram_aprons(
     let apron_w = 0.24;
     let apron_off = half_gauge + rail_w * 0.5 + apron_w * 0.5 + 0.04;
     let mut apron_polys = Vec::new();
-    for track in tracks {
+    for spine in track_spines.iter().flatten() {
         for side in [-1.0, 1.0] {
-            if let Some(ring) = offset_ribbon_ring(track, side * apron_off, apron_w, proj) {
+            if let Some(ring) = spine.offset_ring(side * apron_off, apron_w, proj) {
                 apron_polys.push(vec![ring]);
             }
         }
@@ -160,7 +160,7 @@ pub(super) fn append_tram_aprons(
 
 /// Appends concrete edging curbs flanking grassy tram / light-rail track beds (`surface=grass`).
 pub(super) fn append_grass_borders(
-    center: &PolyLine,
+    center_spine: &RibbonSpine,
     bed_width: f64,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
@@ -170,7 +170,7 @@ pub(super) fn append_grass_borders(
     let border_off = bed_width / 2.0 + border_w * 0.5;
     let mut border_polys = Vec::new();
     for side in [-1.0, 1.0] {
-        if let Some(ring) = offset_ribbon_ring(center, side * border_off, border_w, proj) {
+        if let Some(ring) = center_spine.offset_ring(side * border_off, border_w, proj) {
             border_polys.push(vec![ring]);
         }
     }
@@ -182,9 +182,11 @@ pub(super) fn append_grass_borders(
     );
 }
 
-/// Appends raised concrete safety parapets along both outer edges of elevated railway bridges/viaducts.
+/// Appends raised concrete safety parapets (plus rhythmic architectural pilasters at `CloseUp3D`)
+/// along both outer edges of elevated railway bridges/viaducts.
 pub(super) fn append_bridge_parapets(
     center: &PolyLine,
+    center_spine: &RibbonSpine,
     bed_width: f64,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
@@ -194,7 +196,7 @@ pub(super) fn append_bridge_parapets(
     let parapet_off = bed_width / 2.0 + parapet_w * 0.45;
     let mut parapet_polys = Vec::new();
     for side in [-1.0, 1.0] {
-        if let Some(ring) = offset_ribbon_ring(center, side * parapet_off, parapet_w, proj) {
+        if let Some(ring) = center_spine.offset_ring(side * parapet_off, parapet_w, proj) {
             parapet_polys.push(vec![ring]);
         }
     }
@@ -204,13 +206,68 @@ pub(super) fn append_bridge_parapets(
         "rail bridge parapet",
         opts.batch_multi_polygons,
     );
+
+    if opts.lod != RailwayLod::CloseUp3D {
+        return;
+    }
+
+    // Rhythmic concrete parapet pilasters / structural buttresses every ~12 m for 3D depth.
+    let total_len = center.length().inner_meters();
+    if total_len < 6.0 {
+        return;
+    }
+    let pilaster_spacing: f64 = 12.0;
+    let first_d = (pilaster_spacing * 0.35).min(total_len * 0.5);
+    let max_d = (total_len - 2.0).max(first_d + 0.1);
+    let pilaster_off = parapet_off + 0.08;
+    let mut pilaster_polys = Vec::new();
+    let mut dist_so_far = 0.0;
+    let mut next_d = first_d;
+
+    for pair in center.points().windows(2) {
+        let (p0, p1) = (pair[0], pair[1]);
+        let dx = p1.x() - p0.x();
+        let dy = p1.y() - p0.y();
+        let seg_len = dx.hypot(dy);
+        if seg_len < 1e-6 {
+            continue;
+        }
+        let seg_end = dist_so_far + seg_len;
+        if next_d <= seg_end {
+            let inv_len = 1.0 / seg_len;
+            let ux = dx * inv_len;
+            let uy = dy * inv_len;
+            let nx = -uy;
+            let ny = ux;
+            while next_d <= seg_end && next_d <= max_d {
+                let along = next_d - dist_so_far;
+                let cx = p0.x() + ux * along;
+                let cy = p0.y() + uy * along;
+                for side in [-1.0, 1.0] {
+                    let pt = Pt2D::new(cx + nx * (side * pilaster_off), cy + ny * (side * pilaster_off));
+                    pilaster_polys.push(vec![oriented_rect_ring(pt, ux, uy, 0.46, 0.44, proj)]);
+                }
+                next_d += pilaster_spacing;
+            }
+        }
+        dist_so_far = seg_end;
+        if next_d > max_d {
+            break;
+        }
+    }
+    push_polygons(
+        out,
+        pilaster_polys,
+        "rail bridge pilaster",
+        opts.batch_multi_polygons,
+    );
 }
 
 /// Appends overhead catenary contact wires (5.45 m elevation) and, on non-embedded corridors,
 /// trackside steel H-beam masts (6.4 m) with cantilevered support arms (5.55 m).
 pub(super) fn append_catenary_features(
     center: &PolyLine,
-    track_centers: &[PolyLine],
+    track_spines: &[Option<RibbonSpine>],
     bed_width: f64,
     info: &RailwayInfo,
     proj: &GpsProjector,
@@ -219,8 +276,8 @@ pub(super) fn append_catenary_features(
 ) {
     // 1. Overhead contact wire centered above each track (drawn for both streetcars and open rail).
     let mut wire_polys = Vec::new();
-    for track in track_centers {
-        if let Some(ring) = polyline_ribbon_ring(track, 0.055, proj) {
+    for spine in track_spines.iter().flatten() {
+        if let Some(ring) = spine.centered_ring(0.055, proj) {
             wire_polys.push(vec![ring]);
         }
     }
@@ -242,7 +299,7 @@ pub(super) fn append_catenary_features(
     let max_dist = (total_len - 3.0).max(first_mast + 0.1);
 
     let mast_offset = bed_width / 2.0 + 0.36;
-    let far_reach = if track_centers.len() > 1 {
+    let far_reach = if track_spines.len() > 1 {
         bed_width / 2.0 - 0.35
     } else {
         0.30
@@ -301,8 +358,81 @@ pub(super) fn append_catenary_features(
     push_polygons(out, arm_polys, "catenary arm", opts.batch_multi_polygons);
 }
 
-/// Appends check/guard rails along the middle of switch connectors and a manganese-steel frog nose
-/// casting where diverging routes split inside a 3+ arm pure-railway turnout.
+/// Appends terminus buffer stops with red impact crossbeam plus, at `High`/`CloseUp3D`,
+/// twin steel A-frame bracing struts and forward rubber/steel buffer pads.
+pub(super) fn append_buffer_stops(
+    arm: &RailArm<'_>,
+    proj: &GpsProjector,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<Feature>,
+) {
+    let half_gauge = arm.info.gauge_meters * 0.5;
+    let stop_len = arm.info.gauge_meters + 0.45;
+    let stop_thick = if opts.lod == RailwayLod::CloseUp3D {
+        0.30
+    } else {
+        0.40
+    };
+    let detailed_frame = matches!(opts.lod, RailwayLod::High | RailwayLod::CloseUp3D);
+    let detailed_pads = opts.lod == RailwayLod::CloseUp3D;
+
+    let mut frame_polys = Vec::new();
+    let mut stop_polys = Vec::new();
+    let mut pad_polys = Vec::new();
+
+    for &(pt, (ux, uy)) in &arm.tracks {
+        let nx = -uy;
+        let ny = ux;
+        // `u` points INTO the terminus intersection; place beam slightly into the terminus pad.
+        let beam_pt = Pt2D::new(pt.x() + ux * 0.28, pt.y() + uy * 0.28);
+        stop_polys.push(vec![oriented_rect_ring(
+            beam_pt, ux, uy, stop_len, stop_thick, proj,
+        )]);
+
+        if detailed_frame {
+            // Twin steel A-frame bracing struts extending behind the impact beam along both rails.
+            let brace_center = Pt2D::new(pt.x() + ux * 0.92, pt.y() + uy * 0.92);
+            for side in [-1.0, 1.0] {
+                let leg_pt = Pt2D::new(
+                    brace_center.x() + nx * (side * half_gauge),
+                    brace_center.y() + ny * (side * half_gauge),
+                );
+                frame_polys.push(vec![oriented_rect_ring(leg_pt, ux, uy, 0.18, 1.12, proj)]);
+            }
+        }
+
+        if detailed_pads {
+            // Twin forward-facing impact buffer pads protruding slightly toward oncoming trains.
+            let pad_center = Pt2D::new(pt.x() + ux * 0.04, pt.y() + uy * 0.04);
+            let pad_off = half_gauge * 0.64;
+            for side in [-1.0, 1.0] {
+                let p = Pt2D::new(
+                    pad_center.x() + nx * (side * pad_off),
+                    pad_center.y() + ny * (side * pad_off),
+                );
+                pad_polys.push(vec![oriented_rect_ring(p, ux, uy, 0.30, 0.22, proj)]);
+            }
+        }
+    }
+
+    push_polygons(
+        out,
+        frame_polys,
+        "rail buffer frame",
+        opts.batch_multi_polygons,
+    );
+    push_polygons(
+        out,
+        stop_polys,
+        "rail buffer stop",
+        opts.batch_multi_polygons,
+    );
+    push_polygons(out, pad_polys, "rail buffer pad", opts.batch_multi_polygons);
+}
+
+/// Appends check/guard rails, a tapered manganese-steel frog nose casting, and a trackside
+/// point-machine actuator box + throw rod inside a 3+ arm pure-railway turnout.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn append_switch_details(
     curves: &[PolyLine],
     half_gauge: f64,
@@ -310,9 +440,11 @@ pub(super) fn append_switch_details(
     proj: &GpsProjector,
     guard_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
     frog_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
+    switch_box_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
+    switch_rod_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
 ) {
-    let guard_w = (rail_w * 0.72).clamp(0.06, 0.09);
-    let guard_off = (half_gauge - rail_w * 0.5 - 0.085).max(0.15);
+    let guard_w = (rail_w * 0.70).clamp(0.055, 0.085);
+    let guard_off = (half_gauge - rail_w * 0.5 - 0.07).max(0.15);
 
     for curve in curves {
         let len = curve.length().inner_meters();
@@ -323,23 +455,104 @@ pub(super) fn append_switch_details(
         let d_start = len * 0.26;
         let d_end = len * 0.74;
         if let Some(sub) = extract_sub_polyline(curve, d_start, d_end) {
-            for side in [-1.0, 1.0] {
-                if let Some(ring) = offset_ribbon_ring(&sub, side * guard_off, guard_w, proj) {
-                    guard_polys.push(vec![ring]);
+            if let Some(spine) = RibbonSpine::from_polyline(&sub) {
+                for side in [-1.0, 1.0] {
+                    if let Some(ring) = spine.offset_ring(side * guard_off, guard_w, proj) {
+                        guard_polys.push(vec![ring]);
+                    }
                 }
             }
         }
     }
 
-    // Place a bright manganese-steel frog nose casting at the approximate point where two
-    // diverging track curves separate by ~0.5 * gauge (the physical crossing nose).
+    // Place a tapered manganese-steel frog nose casting + trackside point machine & throw rod
+    // for diverging switch pairs.
     if curves.len() >= 2 {
         let c0 = &curves[0];
         let c1 = &curves[1];
         if let Some((frog_pt, ux, uy)) = estimate_frog_nose(c0, c1, half_gauge) {
-            let ring = oriented_rect_ring(frog_pt, ux, uy, 0.26, 1.15, proj);
-            frog_polys.push(vec![ring]);
+            frog_polys.push(vec![tapered_frog_ring(frog_pt, ux, uy, proj)]);
         }
+        if let Some((blade_pt, ux, uy, box_side)) = estimate_switch_point_machine(c0, c1) {
+            let nx = -uy;
+            let ny = ux;
+            let box_off = half_gauge + 0.92;
+            let box_pt = Pt2D::new(
+                blade_pt.x() + nx * (box_side * box_off),
+                blade_pt.y() + ny * (box_side * box_off),
+            );
+            // Dark-steel point machine motor casing trackside next to the switch points.
+            switch_box_polys.push(vec![oriented_rect_ring(box_pt, ux, uy, 0.54, 0.86, proj)]);
+
+            // Steel throw rod spanning from the point machine box across to the switch rails.
+            let rod_len = box_off + half_gauge * 0.7;
+            let rod_center_off = box_side * (box_off * 0.5 - half_gauge * 0.15);
+            let rod_pt = Pt2D::new(
+                blade_pt.x() + nx * rod_center_off,
+                blade_pt.y() + ny * rod_center_off,
+            );
+            switch_rod_polys.push(vec![oriented_rect_ring(
+                rod_pt, ux, uy, rod_len, 0.11, proj,
+            )]);
+        }
+    }
+}
+
+/// Appends hollow 3D concrete tunnel portal arches (two side piers + elevated overhead lintel)
+/// wherever an underground tunnel arm transitions to an open-air rail arm.
+pub(super) fn append_tunnel_portals(
+    arms: &[RailArm<'_>],
+    proj: &GpsProjector,
+    pier_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
+    lintel_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
+) {
+    let has_tunnel = arms.iter().any(|a| a.info.is_tunnel);
+    let has_open = arms.iter().any(|a| !a.info.is_tunnel);
+    if !has_tunnel || !has_open {
+        return;
+    }
+
+    for arm in arms {
+        if !arm.info.is_tunnel || arm.tracks.is_empty() {
+            continue;
+        }
+        let n = arm.tracks.len();
+        let (p_left, d_left) = arm.tracks[0];
+        let (p_right, _) = arm.tracks[n - 1];
+        let mid = Pt2D::new(
+            (p_left.x() + p_right.x()) * 0.5,
+            (p_left.y() + p_right.y()) * 0.5,
+        );
+        let (ux, uy) = d_left;
+        let nx = -uy;
+        let ny = ux;
+        let track_span = p_left.dist_to(p_right).inner_meters();
+        let clear_half = track_span * 0.5 + arm.info.gauge_meters * 0.5 + 0.95;
+        let pier_w = 0.65;
+        let portal_depth = 0.85;
+
+        for side in [-1.0, 1.0] {
+            let pier_off = clear_half + pier_w * 0.5;
+            let pier_pt = Pt2D::new(mid.x() + nx * (side * pier_off), mid.y() + ny * (side * pier_off));
+            pier_polys.push(vec![oriented_rect_ring(
+                pier_pt,
+                ux,
+                uy,
+                pier_w,
+                portal_depth,
+                proj,
+            )]);
+        }
+
+        let lintel_span = (clear_half + pier_w) * 2.0;
+        lintel_polys.push(vec![oriented_rect_ring(
+            mid,
+            ux,
+            uy,
+            lintel_span,
+            portal_depth + 0.10,
+            proj,
+        )]);
     }
 }
 
@@ -417,6 +630,9 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "rail bed paved" => (0.00, 0.02, "asphalt"),
         "rail bridge deck" => (0.00, 0.18, "bridge_concrete"),
         "rail bridge parapet" => (0.18, 0.68, "concrete_wall"),
+        "rail bridge pilaster" => (0.18, 0.78, "concrete_wall"),
+        "rail tunnel portal pier" => (0.00, 4.80, "concrete_wall"),
+        "rail tunnel portal lintel" => (3.85, 0.95, "concrete_wall"),
         "rail crossing deck" => {
             if is_flush {
                 (0.012, 0.016, "crossing_panel")
@@ -452,10 +668,14 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         }
         "rail guard" => (0.21, 0.11, "weathered_steel"),
         "rail switch frog" => (0.23, 0.105, "polished_steel"),
+        "rail switch box" => (0.10, 0.36, "switch_box"),
+        "rail switch rod" => (0.19, 0.06, "dark_steel"),
         "third rail" => (0.16, 0.16, "conductor_steel"),
         "funicular cable" => (0.19, 0.05, "steel_cable"),
         "monorail beam" => (0.00, 1.25, "concrete"),
-        "rail buffer stop" => (0.19, 1.00, "painted_steel_red"),
+        "rail buffer frame" => (0.19, 0.78, "weathered_steel"),
+        "rail buffer stop" => (0.22, 0.92, "painted_steel_red"),
+        "rail buffer pad" => (0.78, 0.30, "dark_steel"),
         "rail crossing post" => (0.00, 3.20, "painted_steel"),
         "catenary mast" => (0.00, 6.40, "galvanized_steel"),
         "catenary arm" => (5.55, 0.14, "galvanized_steel"),
@@ -557,6 +777,62 @@ fn estimate_frog_nose(c0: &PolyLine, c1: &PolyLine, half_gauge: f64) -> Option<(
     best.map(|(_, pt, ux, uy)| (pt, ux, uy))
 }
 
+/// Builds a sleek tapered manganese-steel V-nose frog polygon oriented along `(ux, uy)`.
+fn tapered_frog_ring(center: Pt2D, ux: f64, uy: f64, proj: &GpsProjector) -> Vec<Vec<f64>> {
+    let half_len = 0.68;
+    let tip_hw = 0.055;
+    let heel_hw = 0.17;
+    let nx = -uy;
+    let ny = ux;
+    let cx = center.x();
+    let cy = center.y();
+
+    let p0 = proj.project_vec(cx - ux * half_len - nx * tip_hw, cy - uy * half_len - ny * tip_hw);
+    let p1 = proj.project_vec(cx + ux * half_len - nx * heel_hw, cy + uy * half_len - ny * heel_hw);
+    let p2 = proj.project_vec(cx + ux * half_len + nx * heel_hw, cy + uy * half_len + ny * heel_hw);
+    let p3 = proj.project_vec(cx - ux * half_len + nx * tip_hw, cy - uy * half_len + ny * tip_hw);
+    vec![p0.clone(), p1, p2, p3, p0]
+}
+
+/// Estimates the switch-blade toe position, track direction, and safe outer side (`-1.0` or `1.0`)
+/// away from the diverging branch so the trackside point machine never lands between rails.
+fn estimate_switch_point_machine(c0: &PolyLine, c1: &PolyLine) -> Option<(Pt2D, f64, f64, f64)> {
+    let l0 = c0.length().inner_meters();
+    let l1 = c1.length().inner_meters();
+    if l0 < 2.2 || l1 < 2.2 {
+        return None;
+    }
+    let (s0, e0) = (c0.first_pt(), c0.last_pt());
+    let (s1, e1) = (c1.first_pt(), c1.last_pt());
+    let same_dir =
+        (e0.x() - s0.x()) * (e1.x() - s1.x()) + (e0.y() - s0.y()) * (e1.y() - s1.y()) >= 0.0;
+
+    let d_start = if same_dir {
+        s0.dist_to(s1).inner_meters()
+    } else {
+        s0.dist_to(e1).inner_meters()
+    };
+    let d_end = if same_dir {
+        e0.dist_to(e1).inner_meters()
+    } else {
+        e0.dist_to(s1).inner_meters()
+    };
+
+    // Place the point machine ~18% from the converging toe end (where switch blades sit).
+    let toe_frac = if d_start <= d_end { 0.18 } else { 0.82 };
+    let (blade_pt, (ux, uy)) = sample_point_and_dir(c0, l0 * toe_frac)?;
+
+    // Determine which side c1 diverges toward at mid-switch, and put the box on the opposite side.
+    let mid0 = sample_point_and_dir(c0, l0 * 0.5)?.0;
+    let mid1 = sample_point_and_dir(c1, l1 * 0.5)?.0;
+    let nx = -uy;
+    let ny = ux;
+    let diverge_dot = (mid1.x() - mid0.x()) * nx + (mid1.y() - mid0.y()) * ny;
+    let box_side = if diverge_dot >= 0.0 { -1.0 } else { 1.0 };
+
+    Some((blade_pt, ux, uy, box_side))
+}
+
 fn sample_point_and_dir(pl: &PolyLine, target_d: f64) -> Option<(Pt2D, (f64, f64))> {
     let mut dist = 0.0;
     for pair in pl.points().windows(2) {
@@ -579,6 +855,70 @@ fn sample_point_and_dir(pl: &PolyLine, target_d: f64) -> Option<(Pt2D, (f64, f64
     None
 }
 
+/// Covers dead-end or footway-connected boarding platform intersections with a concrete platform
+/// access ramp / end cap so `osm2streets` never leaves a dark asphalt stub at a platform tip.
+pub(super) fn render_platform_intersection(
+    streets: &StreetNetwork,
+    intersection: &Intersection,
+    proj: &GpsProjector,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<Feature>,
+) {
+    if !opts.draw_platforms_and_stops || intersection.kind == IntersectionKind::MapEdge {
+        return;
+    }
+    let mut primary_plat: Option<(&RailwayPlatformInfo, isize)> = None;
+    for r in &intersection.roads {
+        let road = &streets.roads[r];
+        if road.railway.is_some() {
+            return;
+        }
+        if road.lane_specs_ltr.iter().any(|l| {
+            matches!(
+                l.lt,
+                LaneType::Driving | LaneType::Bus | LaneType::SharedLeftTurn | LaneType::Biking
+            )
+        }) {
+            return;
+        }
+        if let Some(ref plat) = road.railway_platform {
+            if opts.allows_kind(plat.kind) {
+                primary_plat = Some((plat, road.layer));
+            }
+        }
+    }
+    let Some((plat, layer)) = primary_plat else {
+        return;
+    };
+
+    let pts = intersection.polygon.get_outer_ring().points();
+    if pts.len() < 4 {
+        return;
+    }
+    let ring: Vec<Vec<f64>> = pts.iter().map(|p| proj.project_vec(p.x(), p.y())).collect();
+    let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
+    if opts.style != RailwayStyle::Realistic {
+        f.set_property("type", "rail map platform");
+        f.set_property("style", opts.style.as_str());
+    } else {
+        let plat_h = match plat.kind {
+            RailwayKind::Rail | RailwayKind::Subway | RailwayKind::Preserved => 0.85,
+            _ => 0.36,
+        };
+        f.set_property("type", "rail platform ramp");
+        if opts.emit_3d_attributes {
+            f.set_property("base_height_m", 0.0);
+            f.set_property("height_m", plat_h * 0.55);
+            f.set_property("material", "platform_concrete");
+        }
+    }
+    f.set_property("railway_kind", plat.kind.as_str());
+    f.set_property("intersection", intersection.id.0);
+    f.set_property("layer", layer);
+    f.set_property("lod", opts.lod.as_str());
+    out.push(f);
+}
+
 /// Renders a railway / streetcar / light-rail boarding platform way across Map, Realistic, and 3D.
 pub(super) fn render_railway_platform(
     road: &Road,
@@ -592,6 +932,9 @@ pub(super) fn render_railway_platform(
     if total_len < 1.0 {
         return;
     }
+    let Some(center_spine) = RibbonSpine::from_polyline(&center) else {
+        return;
+    };
 
     let first_idx = out.len();
     let plat_w = road.total_width().inner_meters().max(2.8);
@@ -603,7 +946,7 @@ pub(super) fn render_railway_platform(
     if opts.style != RailwayStyle::Realistic {
         // Map style: crisp understated station platform pill bar along the platform centerline.
         let map_w = plat_w.clamp(2.2, 3.2);
-        if let Some(ring) = polyline_ribbon_ring(&center, map_w, proj) {
+        if let Some(ring) = center_spine.centered_ring(map_w, proj) {
             let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
             f.set_property("type", "rail map platform");
             f.set_property("style", opts.style.as_str());
@@ -611,7 +954,7 @@ pub(super) fn render_railway_platform(
         }
     } else {
         // 1. Concrete boarding platform deck.
-        if let Some(ring) = polyline_ribbon_ring(&center, plat_w, proj) {
+        if let Some(ring) = center_spine.centered_ring(plat_w, proj) {
             let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
             f.set_property("type", "rail platform");
             if opts.emit_3d_attributes {
@@ -628,8 +971,7 @@ pub(super) fn render_railway_platform(
             let tactile_off = (plat_w * 0.5 - tactile_w * 0.5 - 0.06).max(0.3);
             let mut tactile_polys = Vec::new();
             for side in [-1.0, 1.0] {
-                if let Some(ring) = offset_ribbon_ring(&center, side * tactile_off, tactile_w, proj)
-                {
+                if let Some(ring) = center_spine.offset_ring(side * tactile_off, tactile_w, proj) {
                     tactile_polys.push(vec![ring]);
                 }
             }
