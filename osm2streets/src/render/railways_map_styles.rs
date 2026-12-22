@@ -2,13 +2,13 @@ use geojson::Feature;
 use geom::{PolyLine, Pt2D};
 
 use super::railways::{
-    append_sleeper_rings, build_connector_polyline, compute_track_centers, match_arm_tracks,
-    maybe_simplify, pair_railway_arms, polyline_ribbon_ring, push_polygons,
+    append_sleeper_rings, build_connector_polyline, compute_track_centers, map_edge_stub_length,
+    match_arm_tracks, maybe_simplify, pair_railway_arms, polyline_ribbon_ring, push_polygons,
     stamp_intersection_props, CartographicPattern, GpsProjector, RailArm, RailwayLod,
     RailwayRenderOptions, RailwayStyle, RibbonSpine,
 };
 use crate::railway::{RailwayInfo, RailwayKind};
-use crate::{Intersection, LaneType, Road, StreetNetwork};
+use crate::{Intersection, IntersectionKind, LaneType, Road, StreetNetwork};
 
 /// Renders a railway road in `Cartographic` or `TransitMap` map style.
 pub(super) fn render_map_style_road(
@@ -234,6 +234,77 @@ pub(super) fn render_map_style_intersection(
                 arms.push(arm);
             }
         }
+    }
+
+    if arms.len() == 1 && intersection.kind == IntersectionKind::MapEdge {
+        let arm = &arms[0];
+        let info = arm.info;
+        let first_idx = out.len();
+        let mut casings = Vec::new();
+        let mut lines = Vec::new();
+        let mut dashes = Vec::new();
+        let mut ticks = Vec::new();
+        let mut tram_casings = Vec::new();
+        let mut tram_lines = Vec::new();
+        let mut tunnels = Vec::new();
+        let mut transit_halos = Vec::new();
+        let mut transit_lines = Vec::new();
+        let mut transit_highlights = Vec::new();
+
+        for &(pt, (ux, uy)) in &arm.tracks {
+            let stub_len = map_edge_stub_length(intersection, pt, ux, uy);
+            if stub_len < 0.08 {
+                continue;
+            }
+            let end_pt = Pt2D::new(pt.x() + ux * stub_len, pt.y() + uy * stub_len);
+            if let Ok(stub) = PolyLine::new(vec![pt, end_pt]) {
+                emit_map_track_geometry(
+                    &stub,
+                    info.kind,
+                    info.is_tunnel,
+                    gps,
+                    opts,
+                    &mut MapGeometryBuckets {
+                        casings: &mut casings,
+                        lines: &mut lines,
+                        dashes: &mut dashes,
+                        ticks: &mut ticks,
+                        tram_casings: &mut tram_casings,
+                        tram_lines: &mut tram_lines,
+                        tunnels: &mut tunnels,
+                        transit_halos: &mut transit_halos,
+                        transit_lines: &mut transit_lines,
+                        transit_highlights: &mut transit_highlights,
+                    },
+                );
+            }
+        }
+        flush_map_buckets(
+            out,
+            opts.batch_multi_polygons,
+            casings,
+            lines,
+            dashes,
+            ticks,
+            tram_casings,
+            tram_lines,
+            tunnels,
+            transit_halos,
+            transit_lines,
+            transit_highlights,
+        );
+        let style_str = opts.style.as_str();
+        stamp_intersection_props(
+            &mut out[first_idx..],
+            intersection.id.0,
+            info,
+            arm.layer,
+            opts.lod,
+        );
+        for f in &mut out[first_idx..] {
+            f.set_property("style", style_str);
+        }
+        return;
     }
 
     if arms.len() < 2 {
