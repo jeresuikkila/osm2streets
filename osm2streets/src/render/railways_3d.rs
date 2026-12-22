@@ -833,7 +833,8 @@ pub(super) fn append_tunnel_portals(
 }
 
 /// Appends 3D grade-crossing signal mast assemblies (pedestal base, slender mast, dark twin-lamp
-/// signal head, protruding crimson warning lamps, and top crossbuck bar) at rail-road crossings.
+/// signal head, protruding crimson warning lamps, top crossbuck bar, plus CloseUp3D gate motor
+/// housing & raised red/white barrier boom) at rail-road crossings.
 pub(super) fn append_crossing_posts(
     arms: &[RailArm<'_>],
     proj: &GpsProjector,
@@ -845,18 +846,35 @@ pub(super) fn append_crossing_posts(
     let mut head_polys = FlatPolygons::new();
     let mut light_polys = FlatPolygons::new();
     let mut crossbuck_polys = FlatPolygons::new();
+    let mut gate_box_polys = FlatPolygons::new();
+    let mut barrier_polys = FlatPolygons::new();
+    let mut barrier_stripe_polys = FlatPolygons::new();
+    let draw_gates = opts.lod == RailwayLod::CloseUp3D;
 
-    let mut emit_signal = |post_pt: Pt2D, ux: f64, uy: f64| {
+    let mut emit_signal = |post_pt: Pt2D, ux: f64, uy: f64, out_nx: f64, out_ny: f64| {
         append_oriented_rect(post_pt, ux, uy, 0.44, 0.44, proj, &mut base_polys);
         append_oriented_rect(post_pt, ux, uy, 0.15, 0.15, proj, &mut post_polys);
         // Signal bar and crossbuck face oncoming road traffic (wide along track `(ux, uy)`) while
         // wrapping cleanly outside the 0.15 m mast so they stay visible from every angle.
         append_oriented_rect(post_pt, ux, uy, 0.22, 0.88, proj, &mut head_polys);
         for side in [-1.0, 1.0] {
-            let lamp_pt = Pt2D::new(post_pt.x() + ux * (side * 0.27), post_pt.y() + uy * (side * 0.27));
+            let lamp_pt = Pt2D::new(
+                post_pt.x() + ux * (side * 0.27),
+                post_pt.y() + uy * (side * 0.27),
+            );
             append_oriented_rect(lamp_pt, ux, uy, 0.30, 0.22, proj, &mut light_polys);
         }
         append_oriented_rect(post_pt, ux, uy, 0.20, 0.98, proj, &mut crossbuck_polys);
+
+        if draw_gates {
+            // Waist-height gate motor housing + raised (open) red-and-white crossing barrier boom
+            // tucked cleanly on the outward side of the mast so it never obstructs traffic lanes.
+            let box_pt = Pt2D::new(post_pt.x() + out_nx * 0.18, post_pt.y() + out_ny * 0.18);
+            append_oriented_rect(box_pt, ux, uy, 0.30, 0.34, proj, &mut gate_box_polys);
+            let arm_pt = Pt2D::new(post_pt.x() + out_nx * 0.34, post_pt.y() + out_ny * 0.34);
+            append_oriented_rect(arm_pt, ux, uy, 0.10, 0.12, proj, &mut barrier_polys);
+            append_oriented_rect(arm_pt, ux, uy, 0.12, 0.14, proj, &mut barrier_stripe_polys);
+        }
     };
 
     for arm in arms {
@@ -878,7 +896,7 @@ pub(super) fn append_crossing_posts(
             p_right.x() - ux * 0.65 + nx * half_clear,
             p_right.y() - uy * 0.65 + ny * half_clear,
         );
-        emit_signal(post_pt, ux, uy);
+        emit_signal(post_pt, ux, uy, nx, ny);
 
         if n > 1 {
             let (lux, luy) = d_left;
@@ -888,18 +906,104 @@ pub(super) fn append_crossing_posts(
                 p_left.x() - lux * 0.65 + lnx * half_clear,
                 p_left.y() - luy * 0.65 + lny * half_clear,
             );
-            emit_signal(left_pt, lux, luy);
+            emit_signal(left_pt, lux, luy, lnx, lny);
         }
     }
 
     push_flat_polygons(out, base_polys, "rail crossing base", opts.batch_multi_polygons);
     push_flat_polygons(out, post_polys, "rail crossing post", opts.batch_multi_polygons);
+    push_flat_polygons(
+        out,
+        gate_box_polys,
+        "rail crossing gate box",
+        opts.batch_multi_polygons,
+    );
+    push_flat_polygons(
+        out,
+        barrier_polys,
+        "rail crossing barrier",
+        opts.batch_multi_polygons,
+    );
+    push_flat_polygons(
+        out,
+        barrier_stripe_polys,
+        "rail crossing barrier stripe",
+        opts.batch_multi_polygons,
+    );
     push_flat_polygons(out, head_polys, "rail crossing head", opts.batch_multi_polygons);
     push_flat_polygons(out, light_polys, "rail crossing light", opts.batch_multi_polygons);
     push_flat_polygons(
         out,
         crossbuck_polys,
         "rail crossing crossbuck",
+        opts.batch_multi_polygons,
+    );
+}
+
+/// Appends 3D pedestrian rail/tram crossing safety bollards (with safety-yellow reflective collars)
+/// and waist-high approach guardrails flanking the outer corners of pedestrian rail crossings so
+/// the walkway center remains unobstructed while fencing the adjacent track ballast.
+pub(super) fn append_pedestrian_crossing_bollards(
+    arms: &[RailArm<'_>],
+    proj: &GpsProjector,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<RailFeature>,
+) {
+    let mut bollard_polys = FlatPolygons::new();
+    let mut cap_polys = FlatPolygons::new();
+    let mut guardrail_polys = FlatPolygons::new();
+
+    for arm in arms {
+        if arm.info.embedded || arm.info.kind == RailwayKind::Monorail || arm.tracks.is_empty() {
+            continue;
+        }
+        let n = arm.tracks.len();
+        let (p_left, d_left) = arm.tracks[0];
+        let (p_right, d_right) = arm.tracks[n - 1];
+        let deck_half = (arm.info.gauge_meters + 0.90) * 0.5;
+
+        let sides = [
+            (p_left, d_left, (d_left.1, -d_left.0)),
+            (p_right, d_right, (-d_right.1, d_right.0)),
+        ];
+        for (edge_pt, (ux, uy), (nx, ny)) in sides {
+            // Pull back slightly along `-u` so bollards sit right on the outer crosswalk border.
+            let base_x = edge_pt.x() - ux * 0.16;
+            let base_y = edge_pt.y() - uy * 0.16;
+
+            let inner_off = deck_half + 0.34;
+            let outer_off = deck_half + 1.18;
+            let inner_pt = Pt2D::new(base_x + nx * inner_off, base_y + ny * inner_off);
+            let outer_pt = Pt2D::new(base_x + nx * outer_off, base_y + ny * outer_off);
+            let rail_pt = Pt2D::new(
+                base_x + nx * ((inner_off + outer_off) * 0.5),
+                base_y + ny * ((inner_off + outer_off) * 0.5),
+            );
+
+            append_oriented_rect(inner_pt, ux, uy, 0.15, 0.15, proj, &mut bollard_polys);
+            append_oriented_rect(inner_pt, ux, uy, 0.17, 0.17, proj, &mut cap_polys);
+            append_oriented_rect(outer_pt, ux, uy, 0.12, 0.12, proj, &mut bollard_polys);
+            // Guardrail spans across-track (`nx, ny`, which is `length` in `append_oriented_rect`).
+            append_oriented_rect(rail_pt, ux, uy, 0.94, 0.08, proj, &mut guardrail_polys);
+        }
+    }
+
+    push_flat_polygons(
+        out,
+        bollard_polys,
+        "rail crossing bollard",
+        opts.batch_multi_polygons,
+    );
+    push_flat_polygons(
+        out,
+        cap_polys,
+        "rail crossing bollard cap",
+        opts.batch_multi_polygons,
+    );
+    push_flat_polygons(
+        out,
+        guardrail_polys,
+        "rail crossing guardrail",
         opts.batch_multi_polygons,
     );
 }
@@ -974,9 +1078,15 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "rail buffer pad" => (0.78, 0.30, "dark_steel"),
         "rail crossing base" => (0.00, 0.42, "concrete_wall"),
         "rail crossing post" => (0.42, 2.88, "painted_steel"),
+        "rail crossing gate box" => (0.88, 0.42, "dark_steel"),
+        "rail crossing barrier" => (1.12, 2.85, "signal_red"),
+        "rail crossing barrier stripe" => (2.00, 0.85, "painted_steel"),
         "rail crossing head" => (2.34, 0.38, "dark_steel"),
         "rail crossing light" => (2.41, 0.24, "signal_red"),
         "rail crossing crossbuck" => (2.88, 0.24, "painted_steel"),
+        "rail crossing bollard" => (0.00, 0.96, "dark_steel"),
+        "rail crossing bollard cap" => (0.78, 0.14, "tactile_yellow"),
+        "rail crossing guardrail" => (0.76, 0.08, "galvanized_steel"),
         "catenary base" => (0.00, 0.36, "concrete_wall"),
         "catenary mast" => (0.36, 6.04, "galvanized_steel"),
         "catenary arm" => (5.55, 0.13, "galvanized_steel"),
