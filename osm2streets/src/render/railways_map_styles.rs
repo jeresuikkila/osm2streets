@@ -357,7 +357,7 @@ fn emit_cartographic_track(
         let (w, dash, gap) = match opts.lod {
             RailwayLod::Low => (0.90, 4.5, 4.5),
             RailwayLod::Medium => (0.75, 3.0, 3.0),
-            RailwayLod::High => (0.65, 2.2, 2.2),
+            RailwayLod::High | RailwayLod::CloseUp3D => (0.65, 2.2, 2.2),
         };
         append_dash_rings(track, dash, gap, w, gps, b.tunnels);
         return;
@@ -383,7 +383,7 @@ fn emit_cartographic_track(
                         b.tram_lines.push(vec![ring]);
                     }
                 }
-                RailwayLod::High => {
+                RailwayLod::High | RailwayLod::CloseUp3D => {
                     // Sleek dual cartographic streetcar lines inside a delicate casing halo.
                     if let Some(ring) = polyline_ribbon_ring(track, 1.35, gps) {
                         b.tram_casings.push(vec![ring]);
@@ -401,7 +401,7 @@ fn emit_cartographic_track(
                 let (spine_w, tick_spacing, tick_len, tick_w) = match opts.lod {
                     RailwayLod::Low => (0.42, 6.0, 1.25, 0.26),
                     RailwayLod::Medium => (0.34, 4.5, 1.20, 0.22),
-                    RailwayLod::High => (0.28, 3.2, 1.15, 0.20),
+                    RailwayLod::High | RailwayLod::CloseUp3D => (0.28, 3.2, 1.15, 0.20),
                 };
                 if let Some(ring) = polyline_ribbon_ring(track, spine_w, gps) {
                     b.tram_lines.push(vec![ring]);
@@ -427,7 +427,7 @@ fn emit_cartographic_track(
             let (base_casing, dash_len, gap_len) = match opts.lod {
                 RailwayLod::Low => (1.45, 5.5, 5.5),
                 RailwayLod::Medium => (1.20, 3.8, 3.8),
-                RailwayLod::High => (1.05, 2.6, 2.6),
+                RailwayLod::High | RailwayLod::CloseUp3D => (1.05, 2.6, 2.6),
             };
             let casing_w = base_casing * kind_scale;
             let dash_w = casing_w * 0.56;
@@ -447,7 +447,9 @@ fn emit_cartographic_track(
                 RailwayLod::Medium => {
                     (0.46 * kind_scale, 4.4, 2.0 * kind_scale, 0.32 * kind_scale)
                 }
-                RailwayLod::High => (0.38 * kind_scale, 3.0, 1.85 * kind_scale, 0.26 * kind_scale),
+                RailwayLod::High | RailwayLod::CloseUp3D => {
+                    (0.38 * kind_scale, 3.0, 1.85 * kind_scale, 0.26 * kind_scale)
+                }
             };
             if let Some(ring) = polyline_ribbon_ring(track, spine_w, gps) {
                 b.lines.push(vec![ring]);
@@ -477,7 +479,7 @@ fn emit_transit_map_track(
     let (halo_w, line_w) = match opts.lod {
         RailwayLod::Low => (1.55 * kind_scale, 0.92 * kind_scale),
         RailwayLod::Medium => (1.30 * kind_scale, 0.76 * kind_scale),
-        RailwayLod::High => (1.15 * kind_scale, 0.66 * kind_scale),
+        RailwayLod::High | RailwayLod::CloseUp3D => (1.15 * kind_scale, 0.66 * kind_scale),
     };
 
     if is_tunnel {
@@ -491,8 +493,8 @@ fn emit_transit_map_track(
     if let Some(ring) = polyline_ribbon_ring(track, line_w, gps) {
         b.transit_lines.push(vec![ring]);
     }
-    // At High LOD, add a delicate crisp inner stripe so zoomed-in map views stay refined.
-    if opts.lod == RailwayLod::High {
+    // At High/CloseUp3D LOD, add a delicate crisp inner stripe so zoomed-in map views stay refined.
+    if matches!(opts.lod, RailwayLod::High | RailwayLod::CloseUp3D) {
         let hi_w = (line_w * 0.28).max(0.12);
         if kind == RailwayKind::Rail || kind == RailwayKind::Preserved {
             append_dash_rings(track, 2.8, 2.8, hi_w, gps, b.transit_highlights);
