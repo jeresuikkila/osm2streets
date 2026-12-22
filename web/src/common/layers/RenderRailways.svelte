@@ -44,6 +44,7 @@
     draw_catenary: boolean;
     draw_bridge_parapets: boolean;
     draw_crossing_posts: boolean;
+    draw_platforms_and_stops: boolean;
     batch_multi_polygons: boolean;
     simplify_tolerance_meters: number;
     sleeper_spacing_meters: number;
@@ -86,6 +87,7 @@
       draw_catenary: isRealistic && is3D,
       draw_bridge_parapets: isRealistic && is3D,
       draw_crossing_posts: isRealistic && is3D,
+      draw_platforms_and_stops: true,
       batch_multi_polygons: true,
       simplify_tolerance_meters:
         lod === "Low" ? 0.35 : lod === "Medium" ? 0.15 : 0.0,
@@ -161,6 +163,8 @@
     "rail bed concrete",
     "rail bridge deck",
     "rail crossing deck",
+    "rail platform",
+    "rail map platform",
     "tram apron",
     "rail map casing",
     "tram map casing",
@@ -171,6 +175,7 @@
     "rail sleeper concrete",
     "rail fastener",
     "rail crossing tactile",
+    "rail platform tactile",
     "rail map line",
     "tram map line",
     "rail map tunnel",
@@ -188,15 +193,20 @@
     "rail switch frog",
     "rail bridge parapet",
     "rail buffer stop",
+    "rail stop marker",
     "rail map dash",
     "rail map tick",
     "transit map highlight",
+    "transit stop halo",
   ];
   const overheadTypes = [
     "rail crossing post",
+    "rail platform pillar",
+    "rail platform canopy",
     "catenary mast",
     "catenary arm",
     "catenary wire",
+    "transit stop dot",
   ];
 
   const allFeatureColors: Record<string, string> = {
@@ -210,6 +220,11 @@
     "rail bridge parapet": "#9EA3AA",
     "rail crossing deck": "#766C62",
     "rail crossing tactile": "#EAB308",
+    "rail platform": "#C6C4BC",
+    "rail platform tactile": "#FACC15",
+    "rail platform pillar": "#586270",
+    "rail platform canopy": "#475569",
+    "rail stop marker": "#38BDF8",
     "tram apron": "#8E8D87",
     "rail sleeper": "#5C402A",
     "rail sleeper concrete": "#989690",
@@ -229,6 +244,7 @@
     "catenary arm": "#707A88",
     "catenary wire": "#2A3038",
     // Cartographic & TransitMap palette
+    "rail map platform": "#CBD5E1",
     "rail map casing": "#232B38",
     "rail map line": "#232B38",
     "rail map dash": "#F7F8FA",
@@ -238,6 +254,7 @@
     "tram map line": "#38BDF8",
     "transit map halo": "#FFFFFF",
     "transit map highlight": "#F8FAFC",
+    "transit stop dot": "#FFFFFF",
   };
 
   const transitKindColors: Record<string, string> = {
@@ -254,7 +271,11 @@
 
   const colorExpression: any = [
     "case",
-    ["==", ["get", "type"], "transit map line"],
+    [
+      "in",
+      ["get", "type"],
+      ["literal", ["transit map line", "transit stop halo"]],
+    ],
     constructMatchExpression(
       ["get", "railway_kind"],
       transitKindColors,
@@ -422,6 +443,10 @@
     <label>
       <input type="checkbox" bind:checked={options.draw_buffer_stops} />
       Terminus buffer stops
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={options.draw_platforms_and_stops} />
+      Boarding platforms &amp; transit stops
     </label>
     <label>
       <input type="checkbox" bind:checked={options.include_embedded_on_roads} />

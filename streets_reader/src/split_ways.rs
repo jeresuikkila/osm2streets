@@ -18,6 +18,12 @@ pub fn split_up_roads(
 ) -> HashMap<HashablePt2D, RoadID> {
     timer.start("splitting up roads");
 
+    streets.railway_stops = input
+        .railway_stops
+        .drain(..)
+        .filter(|s| streets.boundary_polygon.contains_pt(s.pt))
+        .collect();
+
     // Note all logic here is based on treating points as HashablePt2D, not as OSM node IDs. That's
     // because some members of way.pts might be synthetic, from clipping.
 

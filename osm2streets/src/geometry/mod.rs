@@ -81,6 +81,7 @@ impl InputRoad {
             stop_line_end: StopLine::dummy(),
             railway: None,
             embedded_rails: None,
+            railway_platform: None,
         }
     }
 }

@@ -68,6 +68,9 @@ pub struct Road {
     /// Embedded streetcar / rail tracks on a regular highway (`embedded_rails=*`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_rails: Option<crate::RailwayKind>,
+    /// Rail / streetcar boarding platform metadata if this way is tagged `railway=platform`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub railway_platform: Option<crate::RailwayPlatformInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -164,6 +167,7 @@ impl Road {
             stop_line_end: StopLine::dummy(),
             railway: crate::RailwayInfo::from_osm_tags(&osm_tags),
             embedded_rails: crate::railway::parse_embedded_rails(&osm_tags),
+            railway_platform: crate::RailwayPlatformInfo::from_osm_tags(&osm_tags),
         };
 
         result.update_center_line(config.driving_side); // TODO delay this until trim_start and trim_end are calculated

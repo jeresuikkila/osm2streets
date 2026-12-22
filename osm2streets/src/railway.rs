@@ -250,6 +250,101 @@ pub fn parse_embedded_rails(tags: &Tags) -> Option<RailwayKind> {
     })
 }
 
+/// Metadata for a rail / tram / light-rail boarding platform way (`railway=platform` or
+/// `public_transport=platform` serving a rail mode).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RailwayPlatformInfo {
+    pub kind: RailwayKind,
+    pub tactile_paving: bool,
+    pub has_shelter: bool,
+}
+
+impl RailwayPlatformInfo {
+    pub fn from_osm_tags(tags: &Tags) -> Option<Self> {
+        let is_rail_platform = tags.is("railway", "platform")
+            || (tags.is("public_transport", "platform")
+                && (tags.is("tram", "yes")
+                    || tags.is("light_rail", "yes")
+                    || tags.is("train", "yes")
+                    || tags.is("subway", "yes")
+                    || tags.is("rail", "yes")
+                    || tags.is("monorail", "yes")));
+        if !is_rail_platform {
+            return None;
+        }
+        let kind = if tags.is("tram", "yes") {
+            RailwayKind::Tram
+        } else if tags.is("light_rail", "yes") {
+            RailwayKind::LightRail
+        } else if tags.is("subway", "yes") {
+            RailwayKind::Subway
+        } else if tags.is("monorail", "yes") {
+            RailwayKind::Monorail
+        } else {
+            RailwayKind::Rail
+        };
+        let tactile_paving = tags.is("tactile_paving", "yes");
+        let has_shelter = tags.is("shelter", "yes") || tags.is("covered", "yes");
+        Some(Self {
+            kind,
+            tactile_paving,
+            has_shelter,
+        })
+    }
+}
+
+/// A streetcar stop, light-rail station, or railway halt/station node extracted from OSM.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RailwayStop {
+    pub pt: geom::Pt2D,
+    pub kind: RailwayKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_code: Option<String>,
+    pub is_station: bool,
+}
+
+impl RailwayStop {
+    pub fn from_osm_node_tags(pt: geom::Pt2D, tags: &Tags) -> Option<Self> {
+        let railway = tags.get("railway").map(String::as_str);
+        let (kind, is_station) = match railway {
+            Some("tram_stop") => (RailwayKind::Tram, false),
+            Some("station") => {
+                let k = match tags.get("station").map(String::as_str) {
+                    Some("light_rail") => RailwayKind::LightRail,
+                    Some("subway") => RailwayKind::Subway,
+                    Some("tram") => RailwayKind::Tram,
+                    Some("monorail") => RailwayKind::Monorail,
+                    _ if tags.is("light_rail", "yes") => RailwayKind::LightRail,
+                    _ if tags.is("subway", "yes") => RailwayKind::Subway,
+                    _ if tags.is("tram", "yes") => RailwayKind::Tram,
+                    _ => RailwayKind::Rail,
+                };
+                (k, true)
+            }
+            Some("halt") => {
+                let k = if tags.is("light_rail", "yes") {
+                    RailwayKind::LightRail
+                } else if tags.is("tram", "yes") {
+                    RailwayKind::Tram
+                } else {
+                    RailwayKind::Rail
+                };
+                (k, false)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            pt,
+            kind,
+            name: tags.get("name").cloned(),
+            ref_code: tags.get("ref").cloned(),
+            is_station,
+        })
+    }
+}
+
 /// Parses OSM `gauge=*` (in millimetres, possibly semicolon-delimited like `1435;1000`) into metres.
 pub fn parse_gauge_meters(raw: &str) -> Option<f64> {
     for part in raw.split(';').map(str::trim) {

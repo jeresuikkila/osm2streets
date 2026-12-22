@@ -23,6 +23,8 @@ pub struct OsmExtract {
     pub traffic_signals: HashMap<HashablePt2D, Option<Direction>>,
     pub cycleway_stop_lines: Vec<(HashablePt2D, Option<Direction>)>,
     pub crossings: HashMap<HashablePt2D, Crossing>,
+    /// Tram stops, light-rail stations, and railway halts extracted from OSM nodes.
+    pub railway_stops: Vec<osm2streets::RailwayStop>,
 }
 
 impl OsmExtract {
@@ -36,11 +38,16 @@ impl OsmExtract {
             traffic_signals: HashMap::new(),
             cycleway_stop_lines: Vec::new(),
             crossings: HashMap::new(),
+            railway_stops: Vec::new(),
         }
     }
 
     pub fn handle_node(&mut self, id: NodeID, node: &Node) {
         self.osm_node_ids.insert(node.pt.to_hashable(), id);
+
+        if let Some(stop) = osm2streets::RailwayStop::from_osm_node_tags(node.pt, &node.tags) {
+            self.railway_stops.push(stop);
+        }
 
         if node.tags.is(osm::HIGHWAY, "traffic_signals") {
             let dir = parse_dir(node.tags.get("traffic_signals:direction"));

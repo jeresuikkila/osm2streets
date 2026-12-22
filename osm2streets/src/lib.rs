@@ -19,7 +19,10 @@ pub use self::intersection::{
     TrafficConflict,
 };
 pub use self::operations::zip_sidepath::Sidepath;
-pub use self::railway::{RailwayElectrification, RailwayInfo, RailwayKind, RailwaySurface};
+pub use self::railway::{
+    RailwayElectrification, RailwayInfo, RailwayKind, RailwayPlatformInfo, RailwayStop,
+    RailwaySurface,
+};
 pub use self::render::{
     ArrowPlacement, ArrowStyle, CartographicPattern, Filter, LinePattern, LineStyle, MarkingStyle,
     RailwayLod, RailwayRenderOptions, RailwayStyle,
@@ -65,6 +68,10 @@ pub struct StreetNetwork {
     pub gps_bounds: GPSBounds,
     pub config: MapConfig,
 
+    /// Streetcar stops, light-rail stations, and railway halts extracted from OSM nodes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub railway_stops: Vec<RailwayStop>,
+
     #[serde(skip_serializing, skip_deserializing)]
     pub debug_steps: Vec<DebugStreets>,
 
@@ -93,6 +100,7 @@ impl StreetNetwork {
             boundary_polygon: Polygon::rectangle(1.0, 1.0),
             gps_bounds: GPSBounds::new(),
             config: MapConfig::default(),
+            railway_stops: Vec::new(),
 
             debug_steps: Vec::new(),
 
@@ -162,6 +170,7 @@ impl StreetNetwork {
                 boundary_polygon: self.boundary_polygon.clone(),
                 gps_bounds: self.gps_bounds.clone(),
                 config: self.config.clone(),
+                railway_stops: self.railway_stops.clone(),
                 debug_steps: Vec::new(),
                 intersection_id_counter: self.intersection_id_counter,
                 road_id_counter: self.road_id_counter,
