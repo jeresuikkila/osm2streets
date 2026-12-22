@@ -105,6 +105,7 @@ fn main() -> Result<()> {
             ("low", RailwayRenderOptions::for_lod(RailwayLod::Low), true),
             ("medium", RailwayRenderOptions::for_lod(RailwayLod::Medium), true),
             ("high", RailwayRenderOptions::for_lod(RailwayLod::High), true),
+            ("closeup_3d", RailwayRenderOptions::world_3d(), true),
             (
                 "cartographic_dash",
                 RailwayRenderOptions::cartographic(RailwayLod::Medium),
