@@ -258,6 +258,7 @@ pub(super) fn render_map_style_intersection(
 
     let mut arms: Vec<RailArm<'_>> = Vec::with_capacity(intersection.roads.len());
     let mut has_non_rail = false;
+    let mut has_driveable_road = false;
     for r in &intersection.roads {
         let road = &streets.roads[r];
         if let Some(ref info) = road.railway {
@@ -269,7 +270,57 @@ pub(super) fn render_map_style_intersection(
             }
         } else {
             has_non_rail = true;
+            if road.lane_specs_ltr.iter().any(|l| {
+                matches!(
+                    l.lt,
+                    LaneType::Driving | LaneType::Bus | LaneType::SharedLeftTurn
+                )
+            }) {
+                has_driveable_road = true;
+            }
         }
+    }
+
+    // Physical non-MapEdge dead-end termini emit crisp perpendicular T-cap bars in both
+    // Cartographic and TransitMap styles so terminal sidings read distinctly from clipped edges.
+    if arms.len() == 1 && !has_non_rail {
+        if intersection.kind != IntersectionKind::MapEdge
+            && opts.draw_rails
+            && !arms[0].info.embedded
+        {
+            let arm = &arms[0];
+            let first_idx = out.len();
+            let (cap_len, cap_thick) = match (arm.info.kind, opts.lod) {
+                (RailwayKind::Tram | RailwayKind::NarrowGauge | RailwayKind::Miniature, RailwayLod::Low) => (1.50, 0.44),
+                (RailwayKind::Tram | RailwayKind::NarrowGauge | RailwayKind::Miniature, _) => (1.35, 0.34),
+                (_, RailwayLod::Low) => (1.95, 0.46),
+                (_, RailwayLod::Medium) => (1.80, 0.38),
+                (_, RailwayLod::High | RailwayLod::CloseUp3D) => (1.68, 0.34),
+            };
+            let mut terminus_polys = FlatPolygons::new();
+            for &(pt, (ux, uy)) in &arm.tracks {
+                let tip = Pt2D::new(pt.x() + ux * 0.14, pt.y() + uy * 0.14);
+                append_oriented_rect(tip, ux, uy, cap_len, cap_thick, gps, &mut terminus_polys);
+            }
+            push_flat_polygons(
+                out,
+                terminus_polys,
+                "rail map terminus",
+                opts.batch_multi_polygons,
+            );
+            let style_str = opts.style.as_str();
+            stamp_intersection_props(
+                &mut out[first_idx..],
+                intersection.id.0,
+                arm.info,
+                arm.layer,
+                opts.lod,
+            );
+            for f in &mut out[first_idx..] {
+                f.style = Some(style_str);
+            }
+        }
+        return;
     }
 
     if arms.len() < 2 {
@@ -285,6 +336,12 @@ pub(super) fn render_map_style_intersection(
     let primary_info = arms[0].info;
     let primary_layer = arms.iter().map(|a| a.layer).max().unwrap_or(0);
     let all_bridge = !has_non_rail && arms.iter().all(|a| a.info.is_bridge && !a.info.embedded);
+    let is_cartographic_grade_crossing = opts.style == RailwayStyle::Cartographic
+        && opts.draw_rails
+        && has_driveable_road
+        && !primary_info.embedded
+        && !primary_info.is_bridge
+        && !primary_info.is_tunnel;
 
     let mut bridge_decks = FlatPolygons::new();
     let mut bridge_casings = FlatPolygons::new();
@@ -298,6 +355,8 @@ pub(super) fn render_map_style_intersection(
     let mut transit_halos = FlatPolygons::new();
     let mut transit_lines = FlatPolygons::new();
     let mut transit_highlights = FlatPolygons::new();
+    let mut crossing_halos = FlatPolygons::new();
+    let mut crossing_marks = FlatPolygons::new();
 
     if all_bridge && opts.draw_rails {
         let pts = intersection.polygon.get_outer_ring().points();
@@ -354,6 +413,15 @@ pub(super) fn render_map_style_intersection(
                     }
                 }
             }
+            if is_cartographic_grade_crossing {
+                append_map_grade_crossing_x(
+                    &curve,
+                    opts.lod,
+                    gps,
+                    &mut crossing_halos,
+                    &mut crossing_marks,
+                );
+            }
             emit_map_track_geometry(
                 &curve,
                 info.kind,
@@ -392,6 +460,18 @@ pub(super) fn render_map_style_intersection(
         transit_lines,
         transit_highlights,
     );
+    push_flat_polygons(
+        out,
+        crossing_halos,
+        "rail map crossing halo",
+        opts.batch_multi_polygons,
+    );
+    push_flat_polygons(
+        out,
+        crossing_marks,
+        "rail map crossing",
+        opts.batch_multi_polygons,
+    );
 
     let style_str = opts.style.as_str();
     stamp_intersection_props(
@@ -403,6 +483,68 @@ pub(super) fn render_map_style_intersection(
     );
     for f in &mut out[first_idx..] {
         f.style = Some(style_str);
+    }
+}
+
+/// Emits a compact cartographic St. Andrew's Cross (`X`) centered on a dedicated rail-road grade
+/// crossing, backed by a crisp white halo so the symbol reads cleanly over track dashes/ticks.
+fn append_map_grade_crossing_x(
+    curve: &PolyLine,
+    lod: RailwayLod,
+    gps: &GpsProjector,
+    out_halo: &mut FlatPolygons,
+    out_cross: &mut FlatPolygons,
+) {
+    let total_len = curve.length().inner_meters();
+    if total_len < 1.5 {
+        return;
+    }
+    let target = total_len * 0.5;
+    let mut dist = 0.0;
+    let mut mid_sample: Option<(Pt2D, f64, f64)> = None;
+    for pair in curve.points().windows(2) {
+        let (p0, p1) = (pair[0], pair[1]);
+        let dx = p1.x() - p0.x();
+        let dy = p1.y() - p0.y();
+        let seg = dx.hypot(dy);
+        if seg < 1e-6 {
+            continue;
+        }
+        if dist + seg >= target {
+            let f = ((target - dist) / seg).clamp(0.0, 1.0);
+            mid_sample = Some((
+                Pt2D::new(p0.x() + dx * f, p0.y() + dy * f),
+                dx / seg,
+                dy / seg,
+            ));
+            break;
+        }
+        dist += seg;
+    }
+    let Some((pt, ux, uy)) = mid_sample else {
+        return;
+    };
+    let (bar_len, bar_thick, halo_pad) = match lod {
+        RailwayLod::Low => (2.50, 0.42, 0.24),
+        RailwayLod::Medium => (2.20, 0.36, 0.22),
+        RailwayLod::High | RailwayLod::CloseUp3D => (2.00, 0.32, 0.20),
+    };
+    const S45: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    let nx = -uy;
+    let ny = ux;
+    for sign in [-1.0_f64, 1.0_f64] {
+        let dx = (ux + sign * nx) * S45;
+        let dy = (uy + sign * ny) * S45;
+        append_oriented_rect(
+            pt,
+            dx,
+            dy,
+            bar_thick + halo_pad * 2.0,
+            bar_len + halo_pad * 2.0,
+            gps,
+            out_halo,
+        );
+        append_oriented_rect(pt, dx, dy, bar_thick, bar_len, gps, out_cross);
     }
 }
 

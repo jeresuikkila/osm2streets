@@ -1261,6 +1261,16 @@ fn render_railway_road(
                         match info.electrification {
                             Some(RailwayElectrification::ThirdRail) => {
                                 let off = half_gauge + 0.40;
+                                if opts.lod == RailwayLod::CloseUp3D {
+                                    super::railways_3d::append_third_rail_insulators(
+                                        &track_centers,
+                                        off,
+                                        false,
+                                        gps,
+                                        opts,
+                                        out,
+                                    );
+                                }
                                 let mut third_polys = FlatPolygons::new();
                                 for spine in track_spines.iter().flatten() {
                                     spine.append_offset_ring(off, 0.12, gps, &mut third_polys);
@@ -1274,6 +1284,16 @@ fn render_railway_road(
                             }
                             Some(RailwayElectrification::FourthRail) => {
                                 let off = half_gauge + 0.40;
+                                if opts.lod == RailwayLod::CloseUp3D {
+                                    super::railways_3d::append_third_rail_insulators(
+                                        &track_centers,
+                                        off,
+                                        true,
+                                        gps,
+                                        opts,
+                                        out,
+                                    );
+                                }
                                 let mut third_polys = FlatPolygons::new();
                                 for spine in track_spines.iter().flatten() {
                                     spine.append_offset_ring(off, 0.12, gps, &mut third_polys);
@@ -1441,6 +1461,16 @@ fn render_embedded_rails_on_highway(
             push_flat_polygons(out, rail_polys, "rail", opts.batch_multi_polygons);
             if draw_wire {
                 push_flat_polygons(out, wire_polys, "catenary wire", opts.batch_multi_polygons);
+                if opts.lod == RailwayLod::CloseUp3D {
+                    let span_w = road.total_width().inner_meters().max(6.8);
+                    super::railways_3d::append_embedded_catenary_spans(
+                        &road.center_line,
+                        span_w,
+                        gps,
+                        opts,
+                        out,
+                    );
+                }
             }
         }
     }
@@ -2980,7 +3010,7 @@ mod tests {
         rail_tags.insert("railway", "rail");
         let rail_net = make_single_road_network(rail_tags, 40.0);
 
-        // Cartographic alternating dashes: casing + dashes (no sleepers/ballast)
+        // Cartographic alternating dashes: casing + dashes + 2 dead-end terminus T-caps
         let dash_feats = rail_net
             .railway_features(&Filter::All, &RailwayRenderOptions::cartographic(RailwayLod::Medium))
             .unwrap();
@@ -2988,9 +3018,17 @@ mod tests {
             .iter()
             .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(dash_types, vec!["rail map casing", "rail map dash"]);
+        assert_eq!(
+            dash_types,
+            vec![
+                "rail map casing",
+                "rail map dash",
+                "rail map terminus",
+                "rail map terminus"
+            ]
+        );
 
-        // Cartographic cross-ticks: spine line + perpendicular ticks
+        // Cartographic cross-ticks: spine line + perpendicular ticks + 2 terminus T-caps
         let tick_feats = rail_net
             .railway_features(
                 &Filter::All,
@@ -3001,9 +3039,17 @@ mod tests {
             .iter()
             .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(tick_types, vec!["rail map line", "rail map tick"]);
+        assert_eq!(
+            tick_types,
+            vec![
+                "rail map line",
+                "rail map tick",
+                "rail map terminus",
+                "rail map terminus"
+            ]
+        );
 
-        // TransitMap: clean halo + line at Medium, + highlight at High
+        // TransitMap: clean halo + line at Medium, + highlight at High (+ 2 terminus T-caps)
         let transit_med = rail_net
             .railway_features(&Filter::All, &RailwayRenderOptions::transit_map(RailwayLod::Medium))
             .unwrap();
@@ -3011,7 +3057,15 @@ mod tests {
             .iter()
             .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(transit_med_types, vec!["transit map halo", "transit map line"]);
+        assert_eq!(
+            transit_med_types,
+            vec![
+                "transit map halo",
+                "transit map line",
+                "rail map terminus",
+                "rail map terminus"
+            ]
+        );
 
         let transit_high = rail_net
             .railway_features(&Filter::All, &RailwayRenderOptions::transit_map(RailwayLod::High))
@@ -3022,7 +3076,13 @@ mod tests {
             .collect();
         assert_eq!(
             transit_high_types,
-            vec!["transit map halo", "transit map line", "transit map highlight"]
+            vec![
+                "transit map halo",
+                "transit map line",
+                "transit map highlight",
+                "rail map terminus",
+                "rail map terminus"
+            ]
         );
 
         // Streetcar in Cartographic style uses sleek tram casing + tram line
@@ -3706,5 +3766,168 @@ mod tests {
             portal_masts >= 2 && portal_masts % 2 == 0,
             "standalone tracks=2 corridor should emit paired 2-mast portal gantries, got {portal_masts}"
         );
+    }
+
+    #[test]
+    fn test_tram_spans_third_rail_insulators_and_map_symbols() {
+        // 1. Embedded streetcar at CloseUp3D emits transverse overhead span wires + hanger clamps
+        let mut tram_tags = Tags::empty();
+        tram_tags.insert("railway", "tram");
+        tram_tags.insert("embedded", "yes");
+        let tram_net = make_single_road_network(tram_tags, 40.0);
+        let tram_feats = tram_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        let tram_types: Vec<_> = tram_feats
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(tram_types.contains(&"catenary wire"));
+        assert!(tram_types.contains(&"catenary span"));
+        assert!(tram_types.contains(&"catenary hanger"));
+        assert!(!tram_types.contains(&"catenary mast"));
+
+        // 2. 4th-rail subway at CloseUp3D emits ceramic insulator pedestals (2x count of 3rd-rail)
+        let mut sub_tags = Tags::empty();
+        sub_tags.insert("railway", "subway");
+        sub_tags.insert("electrified", "4th_rail");
+        let sub_net = make_single_road_network(sub_tags, 20.0);
+        let sub_feats = sub_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        let ins_feat = sub_feats
+            .iter()
+            .find(|f| f.property("type").and_then(|v| v.as_str()) == Some("third rail insulator"))
+            .expect("expected third rail insulator at CloseUp3D");
+        assert_eq!(
+            ins_feat.property("material").and_then(|v| v.as_str()),
+            Some("ceramic")
+        );
+        // High LOD does NOT emit CloseUp3D ceramic insulator pedestals
+        let sub_high = sub_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::for_lod(RailwayLod::High))
+            .unwrap();
+        assert!(!sub_high
+            .iter()
+            .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("third rail insulator")));
+
+        // 3. Cartographic & TransitMap dead-end termini emit crisp perpendicular T-cap bars
+        let sub_carto = sub_net
+            .railway_features(
+                &Filter::All,
+                &RailwayRenderOptions::cartographic(RailwayLod::Medium),
+            )
+            .unwrap();
+        let terminus_count = sub_carto
+            .iter()
+            .filter(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail map terminus"))
+            .count();
+        assert_eq!(
+            terminus_count, 2,
+            "single dead-end rail segment with 2 Terminus intersections should emit 2 map terminus T-bars"
+        );
+        let sub_transit = sub_net
+            .railway_features(
+                &Filter::All,
+                &RailwayRenderOptions::transit_map(RailwayLod::High),
+            )
+            .unwrap();
+        assert!(sub_transit
+            .iter()
+            .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail map terminus")));
+
+        // 4. Dedicated rail crossing a driveable road at grade emits St. Andrew's Cross in Cartographic
+        // (and stays omitted in clean TransitMap).
+        let mut cross_net = StreetNetwork::blank();
+        cross_net.gps_bounds = GPSBounds::from(vec![
+            geom::LonLat::new(-122.34, 47.60),
+            geom::LonLat::new(-122.32, 47.62),
+        ]);
+        let ic = cross_net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(30.0, 30.0),
+            IntersectionKind::Intersection,
+            IntersectionControl::Uncontrolled,
+        );
+        let iw = cross_net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(0.0, 30.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let ie = cross_net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(60.0, 30.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let in_ = cross_net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(30.0, 0.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let is_ = cross_net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(30.0, 60.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let mut rtags = Tags::empty();
+        rtags.insert("railway", "light_rail");
+        for (a, b, pts) in [
+            (iw, ic, vec![Pt2D::new(0.0, 30.0), Pt2D::new(26.0, 30.0)]),
+            (ic, ie, vec![Pt2D::new(34.0, 30.0), Pt2D::new(60.0, 30.0)]),
+        ] {
+            let rid = cross_net.next_road_id();
+            cross_net.insert_road(Road::new(
+                rid,
+                Vec::new(),
+                a,
+                b,
+                PolyLine::must_new(pts),
+                rtags.clone(),
+                &MapConfig::default(),
+            ));
+        }
+        let mut htags = Tags::empty();
+        htags.insert("highway", "primary");
+        htags.insert("lanes", "2");
+        for (a, b, pts) in [
+            (in_, ic, vec![Pt2D::new(30.0, 0.0), Pt2D::new(30.0, 26.0)]),
+            (ic, is_, vec![Pt2D::new(30.0, 34.0), Pt2D::new(30.0, 60.0)]),
+        ] {
+            let rid = cross_net.next_road_id();
+            cross_net.insert_road(Road::new(
+                rid,
+                Vec::new(),
+                a,
+                b,
+                PolyLine::must_new(pts),
+                htags.clone(),
+                &MapConfig::default(),
+            ));
+        }
+        let carto_cross = cross_net
+            .railway_features(
+                &Filter::All,
+                &RailwayRenderOptions::cartographic(RailwayLod::Medium),
+            )
+            .unwrap();
+        assert!(carto_cross
+            .iter()
+            .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail map crossing")));
+        assert!(carto_cross
+            .iter()
+            .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail map crossing halo")));
+        let transit_cross = cross_net
+            .railway_features(
+                &Filter::All,
+                &RailwayRenderOptions::transit_map(RailwayLod::High),
+            )
+            .unwrap();
+        assert!(!transit_cross
+            .iter()
+            .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail map crossing")));
     }
 }
