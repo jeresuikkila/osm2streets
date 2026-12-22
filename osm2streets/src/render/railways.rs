@@ -142,6 +142,8 @@ pub struct RailwayRenderOptions {
     pub draw_bridge_parapets: bool,
     /// Render vertical signal / gate mast posts at rail-road grade crossings.
     pub draw_crossing_posts: bool,
+    /// Render rail/tram boarding platforms (decks, tactile edges, 3D canopies) and stop/station markers.
+    pub draw_platforms_and_stops: bool,
 
     /// Batch repeated geometry per road (e.g. all sleepers on a road) into `MultiPolygon`
     /// features. Dramatically reduces feature count, JSON size, and rendering time.
@@ -203,6 +205,7 @@ impl RailwayRenderOptions {
                 draw_catenary: false,
                 draw_bridge_parapets: false,
                 draw_crossing_posts: false,
+                draw_platforms_and_stops: true,
                 batch_multi_polygons: true,
                 compact_geojson: true,
                 coordinate_precision_decimals: 7,
@@ -238,6 +241,7 @@ impl RailwayRenderOptions {
                 draw_catenary: false,
                 draw_bridge_parapets: false,
                 draw_crossing_posts: false,
+                draw_platforms_and_stops: true,
                 batch_multi_polygons: true,
                 compact_geojson: true,
                 coordinate_precision_decimals: 7,
@@ -273,6 +277,7 @@ impl RailwayRenderOptions {
                 draw_catenary: false,
                 draw_bridge_parapets: false,
                 draw_crossing_posts: false,
+                draw_platforms_and_stops: true,
                 batch_multi_polygons: true,
                 compact_geojson: true,
                 coordinate_precision_decimals: 7,
@@ -308,6 +313,7 @@ impl RailwayRenderOptions {
                 draw_catenary: true,
                 draw_bridge_parapets: true,
                 draw_crossing_posts: true,
+                draw_platforms_and_stops: true,
                 batch_multi_polygons: true,
                 compact_geojson: true,
                 coordinate_precision_decimals: 8,
@@ -489,10 +495,25 @@ impl StreetNetwork {
                 } else {
                     render_railway_road(road, info, gps, opts, &mut features);
                 }
-            } else if opts.include_embedded_on_roads {
-                if let Some(kind) = road.embedded_rails {
-                    if opts.allows_kind(kind) {
-                        embedded_candidates.push((road, kind));
+            } else {
+                if opts.draw_platforms_and_stops {
+                    if let Some(ref plat) = road.railway_platform {
+                        if opts.allows_kind(plat.kind) {
+                            super::railways_3d::render_railway_platform(
+                                road,
+                                plat,
+                                gps,
+                                opts,
+                                &mut features,
+                            );
+                        }
+                    }
+                }
+                if opts.include_embedded_on_roads {
+                    if let Some(kind) = road.embedded_rails {
+                        if opts.allows_kind(kind) {
+                            embedded_candidates.push((road, kind));
+                        }
                     }
                 }
             }
@@ -532,6 +553,10 @@ impl StreetNetwork {
                     render_railway_intersection(self, intersection, gps, opts, &mut features);
                 }
             }
+        }
+
+        if opts.draw_platforms_and_stops && !self.railway_stops.is_empty() && matches!(filter, Filter::All) {
+            super::railways_3d::render_railway_stops(&self.railway_stops, gps, opts, &mut features);
         }
 
         Ok(features)
@@ -2537,5 +2562,65 @@ mod tests {
         assert!(grass_feats
             .iter()
             .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail grass border")));
+    }
+
+    #[test]
+    fn test_platforms_and_stops_rendering() {
+        let mut plat_tags = Tags::empty();
+        plat_tags.insert("highway", "footway");
+        plat_tags.insert("railway", "platform");
+        plat_tags.insert("light_rail", "yes");
+        plat_tags.insert("tactile_paving", "yes");
+        let mut net = make_single_road_network(plat_tags, 35.0);
+        net.railway_stops.push(crate::RailwayStop {
+            pt: Pt2D::new(25.0, 10.0),
+            kind: RailwayKind::LightRail,
+            name: Some("Central Station".to_string()),
+            ref_code: Some("100".to_string()),
+            is_station: true,
+        });
+
+        // 1. CloseUp3D emits platform deck, tactile strips, shelter pillars, canopy, and stop marker
+        let feats_3d = net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        let types_3d: Vec<_> = feats_3d
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(types_3d.contains(&"rail platform"));
+        assert!(types_3d.contains(&"rail platform tactile"));
+        assert!(types_3d.contains(&"rail platform pillar"));
+        assert!(types_3d.contains(&"rail platform canopy"));
+        assert!(types_3d.contains(&"rail stop marker"));
+        for f in &feats_3d {
+            assert!(f.property("base_height_m").and_then(|v| v.as_f64()).is_some());
+            assert!(f.property("height_m").and_then(|v| v.as_f64()).is_some());
+        }
+
+        // 2. TransitMap emits map platform bar + circular station bullseye (halo + dot) with name
+        let feats_map = net
+            .railway_features(&Filter::All, &RailwayRenderOptions::transit_map(RailwayLod::High))
+            .unwrap();
+        let types_map: Vec<_> = feats_map
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(types_map.contains(&"rail map platform"));
+        assert!(types_map.contains(&"transit stop halo"));
+        assert!(types_map.contains(&"transit stop dot"));
+        let stop_dot = feats_map
+            .iter()
+            .find(|f| f.property("type").and_then(|v| v.as_str()) == Some("transit stop dot"))
+            .unwrap();
+        assert_eq!(
+            stop_dot.property("name").and_then(|v| v.as_str()),
+            Some("Central Station")
+        );
+
+        // 3. Disabling draw_platforms_and_stops suppresses all platform and stop features
+        let mut no_plat = RailwayRenderOptions::world_3d();
+        no_plat.draw_platforms_and_stops = false;
+        assert!(net.railway_features(&Filter::All, &no_plat).unwrap().is_empty());
     }
 }

@@ -1,11 +1,14 @@
-use geojson::Feature;
+use geojson::{Feature, Geometry, Value as GeoValue};
 use geom::{PolyLine, Pt2D};
 
 use super::railways::{
-    offset_ribbon_ring, oriented_rect_ring, polyline_ribbon_ring, push_polygons, GpsProjector,
-    RailArm, RailwayRenderOptions,
+    maybe_simplify, offset_ribbon_ring, oriented_rect_ring, polyline_ribbon_ring, push_polygons,
+    GpsProjector, RailArm, RailwayLod, RailwayRenderOptions, RailwayStyle,
 };
-use crate::railway::{RailwayElectrification, RailwayInfo, RailwayKind};
+use crate::railway::{
+    RailwayElectrification, RailwayInfo, RailwayKind, RailwayPlatformInfo, RailwayStop,
+};
+use crate::Road;
 
 /// Returns true if a track should display overhead catenary contact wire / support structures.
 pub(super) fn has_overhead_catenary(info: &RailwayInfo) -> bool {
@@ -574,4 +577,247 @@ fn sample_point_and_dir(pl: &PolyLine, target_d: f64) -> Option<(Pt2D, (f64, f64
         dist += seg;
     }
     None
+}
+
+/// Renders a railway / streetcar / light-rail boarding platform way across Map, Realistic, and 3D.
+pub(super) fn render_railway_platform(
+    road: &Road,
+    plat: &RailwayPlatformInfo,
+    proj: &GpsProjector,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<Feature>,
+) {
+    let center = maybe_simplify(&road.center_line, opts.simplify_tolerance_meters);
+    let total_len = center.length().inner_meters();
+    if total_len < 1.0 {
+        return;
+    }
+
+    let first_idx = out.len();
+    let plat_w = road.total_width().inner_meters().max(2.8);
+    let plat_h = match plat.kind {
+        RailwayKind::Rail | RailwayKind::Subway | RailwayKind::Preserved => 0.85,
+        _ => 0.36,
+    };
+
+    if opts.style != RailwayStyle::Realistic {
+        // Map style: crisp understated station platform pill bar along the platform centerline.
+        let map_w = plat_w.clamp(2.2, 3.2);
+        if let Some(ring) = polyline_ribbon_ring(&center, map_w, proj) {
+            let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
+            f.set_property("type", "rail map platform");
+            f.set_property("style", opts.style.as_str());
+            out.push(f);
+        }
+    } else {
+        // 1. Concrete boarding platform deck.
+        if let Some(ring) = polyline_ribbon_ring(&center, plat_w, proj) {
+            let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
+            f.set_property("type", "rail platform");
+            if opts.emit_3d_attributes {
+                f.set_property("base_height_m", 0.0);
+                f.set_property("height_m", plat_h);
+                f.set_property("material", "platform_concrete");
+            }
+            out.push(f);
+        }
+
+        // 2. Safety-yellow tactile boarding strips along both platform edges (Medium/High/CloseUp3D).
+        if opts.lod != RailwayLod::Low {
+            let tactile_w = 0.26;
+            let tactile_off = (plat_w * 0.5 - tactile_w * 0.5 - 0.06).max(0.3);
+            let mut tactile_polys = Vec::new();
+            for side in [-1.0, 1.0] {
+                if let Some(ring) = offset_ribbon_ring(&center, side * tactile_off, tactile_w, proj)
+                {
+                    tactile_polys.push(vec![ring]);
+                }
+            }
+            let t_start = out.len();
+            push_polygons(
+                out,
+                tactile_polys,
+                "rail platform tactile",
+                opts.batch_multi_polygons,
+            );
+            if opts.emit_3d_attributes {
+                for f in &mut out[t_start..] {
+                    f.set_property("base_height_m", plat_h);
+                    f.set_property("height_m", 0.018);
+                    f.set_property("material", "tactile_yellow");
+                }
+            }
+        }
+
+        // 3. At CloseUp3D, add sleek steel shelter pillars + overhead boarding canopy along the
+        // central 48% of the platform.
+        if opts.lod == RailwayLod::CloseUp3D && total_len >= 8.0 {
+            let d_start = total_len * 0.26;
+            let d_end = total_len * 0.74;
+            if let Some(canopy_pl) = extract_sub_polyline(&center, d_start, d_end) {
+                let canopy_len = canopy_pl.length().inner_meters();
+                let pillar_h = 2.55;
+                let mut pillar_polys = Vec::new();
+                let n_pillars = ((canopy_len / 7.5).round() as usize).clamp(2, 6);
+                for idx in 0..n_pillars {
+                    let frac = if n_pillars == 1 {
+                        0.5
+                    } else {
+                        0.12 + 0.76 * (idx as f64 / (n_pillars - 1) as f64)
+                    };
+                    if let Some((pt, (ux, uy))) = sample_point_and_dir(&canopy_pl, canopy_len * frac)
+                    {
+                        pillar_polys.push(vec![oriented_rect_ring(pt, ux, uy, 0.20, 0.20, proj)]);
+                    }
+                }
+                let p_start = out.len();
+                push_polygons(
+                    out,
+                    pillar_polys,
+                    "rail platform pillar",
+                    opts.batch_multi_polygons,
+                );
+                if opts.emit_3d_attributes {
+                    for f in &mut out[p_start..] {
+                        f.set_property("base_height_m", plat_h);
+                        f.set_property("height_m", pillar_h);
+                        f.set_property("material", "galvanized_steel");
+                    }
+                }
+
+                let canopy_w = (plat_w - 0.35).max(1.8);
+                if let Some(ring) = polyline_ribbon_ring(&canopy_pl, canopy_w, proj) {
+                    let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
+                    f.set_property("type", "rail platform canopy");
+                    if opts.emit_3d_attributes {
+                        f.set_property("base_height_m", plat_h + pillar_h);
+                        f.set_property("height_m", 0.14);
+                        f.set_property("material", "shelter_canopy");
+                    }
+                    out.push(f);
+                }
+            }
+        }
+    }
+
+    let lod_str = opts.lod.as_str();
+    let kind_str = plat.kind.as_str();
+    for f in &mut out[first_idx..] {
+        f.set_property("railway_kind", kind_str);
+        f.set_property("road", road.id.0);
+        f.set_property("layer", road.layer);
+        f.set_property("lod", lod_str);
+        if plat.tactile_paving {
+            f.set_property("tactile_paving", true);
+        }
+    }
+}
+
+/// Precomputed 16-vertex unit circle (cos, sin) for zero-trig station/stop marker rings.
+const UNIT_CIRCLE_16: [(f64, f64); 16] = [
+    (1.0, 0.0),
+    (0.9238795325, 0.3826834324),
+    (0.7071067812, 0.7071067812),
+    (0.3826834324, 0.9238795325),
+    (0.0, 1.0),
+    (-0.3826834324, 0.9238795325),
+    (-0.7071067812, 0.7071067812),
+    (-0.9238795325, 0.3826834324),
+    (-1.0, 0.0),
+    (-0.9238795325, -0.3826834324),
+    (-0.7071067812, -0.7071067812),
+    (-0.3826834324, -0.9238795325),
+    (0.0, -1.0),
+    (0.3826834324, -0.9238795325),
+    (0.7071067812, -0.7071067812),
+    (0.9238795325, -0.3826834324),
+];
+
+fn circle_ring(pt: Pt2D, radius: f64, proj: &GpsProjector) -> Vec<Vec<f64>> {
+    let mut ring = Vec::with_capacity(17);
+    for &(cx, cy) in &UNIT_CIRCLE_16 {
+        ring.push(proj.project_vec(pt.x() + cx * radius, pt.y() + cy * radius));
+    }
+    if let Some(first) = ring.first().cloned() {
+        ring.push(first);
+    }
+    ring
+}
+
+/// Renders OSM streetcar stops, light-rail stations, and railway halts across Map & Realistic styles.
+pub(super) fn render_railway_stops(
+    stops: &[RailwayStop],
+    proj: &GpsProjector,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<Feature>,
+) {
+    let is_map_style = opts.style != RailwayStyle::Realistic;
+    let lod_str = opts.lod.as_str();
+    let style_str = opts.style.as_str();
+
+    for stop in stops {
+        if !opts.allows_kind(stop.kind) {
+            continue;
+        }
+        let kind_str = stop.kind.as_str();
+        let first_idx = out.len();
+
+        if is_map_style {
+            // Iconic circular transit stop / station bullseye marker right on the map line.
+            let outer_r = if stop.is_station {
+                match opts.lod {
+                    RailwayLod::Low => 3.2,
+                    RailwayLod::Medium => 2.6,
+                    RailwayLod::High | RailwayLod::CloseUp3D => 2.2,
+                }
+            } else {
+                match opts.lod {
+                    RailwayLod::Low => 2.1,
+                    RailwayLod::Medium => 1.75,
+                    RailwayLod::High | RailwayLod::CloseUp3D => 1.45,
+                }
+            };
+            let inner_r = outer_r * 0.56;
+
+            let mut halo = Feature::from(Geometry::new(GeoValue::Polygon(vec![circle_ring(
+                stop.pt, outer_r, proj,
+            )])));
+            halo.set_property("type", "transit stop halo");
+            halo.set_property("style", style_str);
+            out.push(halo);
+
+            let mut dot = Feature::from(Geometry::new(GeoValue::Polygon(vec![circle_ring(
+                stop.pt, inner_r, proj,
+            )])));
+            dot.set_property("type", "transit stop dot");
+            dot.set_property("style", style_str);
+            out.push(dot);
+        } else if matches!(opts.lod, RailwayLod::High | RailwayLod::CloseUp3D) {
+            // In Realistic street-level / 3D views, emit a flush low-profile boarding marker so
+            // it never spawns a vertical obstruction in the middle of the rails.
+            let r = if stop.is_station { 0.85 } else { 0.55 };
+            let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![circle_ring(
+                stop.pt, r, proj,
+            )])));
+            f.set_property("type", "rail stop marker");
+            if opts.emit_3d_attributes {
+                f.set_property("base_height_m", 0.02);
+                f.set_property("height_m", 0.02);
+                f.set_property("material", "transit_sign");
+            }
+            out.push(f);
+        }
+
+        for f in &mut out[first_idx..] {
+            f.set_property("railway_kind", kind_str);
+            f.set_property("lod", lod_str);
+            f.set_property("is_station", stop.is_station);
+            if let Some(ref name) = stop.name {
+                f.set_property("name", name.as_str());
+            }
+            if let Some(ref r) = stop.ref_code {
+                f.set_property("ref", r.as_str());
+            }
+        }
+    }
 }
