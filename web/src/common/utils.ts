@@ -75,6 +75,8 @@ const layerZorder = [
   "railways-bed",
   "railways-sleepers",
   "railways-rails",
+  "railways-overhead",
+  "railways-3d",
 
   // Street Explorer only
   "movements",

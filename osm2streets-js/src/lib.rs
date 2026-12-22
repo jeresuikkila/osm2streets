@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 use osm2streets::{
-    osm, DebugStreets, DrivingSide, Filter, IntersectionID, LaneID, MapConfig, Placement,
-    RailwayLod, RailwayRenderOptions, RoadID, RoadSideID, SideOfRoad, Sidepath, StreetNetwork,
-    Transformation,
+    osm, CartographicPattern, DebugStreets, DrivingSide, Filter, IntersectionID, LaneID, MapConfig,
+    Placement, RailwayLod, RailwayRenderOptions, RailwayStyle, RoadID, RoadSideID, SideOfRoad,
+    Sidepath, StreetNetwork, Transformation,
 };
 
 static SETUP_LOGGER: Once = Once::new();
@@ -154,19 +154,52 @@ impl JsStreetNetwork {
     }
 }
 
+fn parse_railway_lod(lod: &str) -> Result<RailwayLod, JsValue> {
+    match lod.to_ascii_lowercase().as_str() {
+        "low" => Ok(RailwayLod::Low),
+        "medium" | "med" => Ok(RailwayLod::Medium),
+        "high" => Ok(RailwayLod::High),
+        "closeup_3d" | "closeup3d" | "3d" | "world_3d" => Ok(RailwayLod::CloseUp3D),
+        other => Err(JsValue::from_str(&format!(
+            "Unknown RailwayLod = {other} (expected Low, Medium, High, or CloseUp3D)"
+        ))),
+    }
+}
+
 #[wasm_bindgen(js_name = railwayRenderOptionsForLod)]
 pub fn railway_render_options_for_lod(lod: &str) -> Result<JsValue, JsValue> {
-    let lod = match lod.to_ascii_lowercase().as_str() {
-        "low" => RailwayLod::Low,
-        "medium" | "med" => RailwayLod::Medium,
-        "high" => RailwayLod::High,
+    let lod = parse_railway_lod(lod)?;
+    serde_wasm_bindgen::to_value(&RailwayRenderOptions::for_lod(lod)).map_err(err_to_js)
+}
+
+#[wasm_bindgen(js_name = railwayRenderOptionsForStyleAndLod)]
+pub fn railway_render_options_for_style_and_lod(style: &str, lod: &str) -> Result<JsValue, JsValue> {
+    let lod = parse_railway_lod(lod)?;
+    let mut opts = match style.to_ascii_lowercase().as_str() {
+        "realistic" => RailwayRenderOptions::for_style_and_lod(RailwayStyle::Realistic, lod),
+        "world_3d" | "closeup_3d" | "closeup3d" => RailwayRenderOptions::world_3d(),
+        "cartographic" | "cartographic_dash" | "dash" => {
+            RailwayRenderOptions::cartographic(lod)
+        }
+        "cartographic_ticks" | "ticks" => {
+            let mut o = RailwayRenderOptions::cartographic(lod);
+            o.cartographic_pattern = CartographicPattern::CrossTicks;
+            o
+        }
+        "transit_map" | "transit" => RailwayRenderOptions::transit_map(lod),
         other => {
             return Err(JsValue::from_str(&format!(
-                "Unknown RailwayLod = {other} (expected Low, Medium, or High)"
+                "Unknown RailwayStyle = {other} (expected Realistic, Cartographic, CartographicTicks, TransitMap, or World3D)"
             )));
         }
     };
-    serde_wasm_bindgen::to_value(&RailwayRenderOptions::for_lod(lod)).map_err(err_to_js)
+    if matches!(
+        style.to_ascii_lowercase().as_str(),
+        "world_3d" | "closeup_3d" | "closeup3d"
+    ) {
+        opts.lod = RailwayLod::CloseUp3D;
+    }
+    serde_wasm_bindgen::to_value(&opts).map_err(err_to_js)
 }
 
 #[wasm_bindgen]
