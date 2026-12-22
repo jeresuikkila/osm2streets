@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{serialize_features, Filter};
 use crate::railway::{RailwayElectrification, RailwayInfo, RailwayKind, RailwaySurface};
-use crate::{LaneType, Road, StreetNetwork};
+use crate::{Intersection, IntersectionKind, LaneType, Road, StreetNetwork};
 
 /// Level of detail for railway geometry generation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -63,6 +63,13 @@ pub struct RailwayRenderOptions {
     pub draw_tram_grooves: bool,
     /// Render ground-level third / fourth conductor rails and funicular haulage cables.
     pub draw_electrification: bool,
+    /// Render continuous curved rails, sleepers, and beds through intersections, seams, switches,
+    /// and rail-road level crossings.
+    pub draw_intersection_tracks: bool,
+    /// Render flush crossing deck panels where ballasted/slab railways cross roads at grade.
+    pub draw_level_crossing_decks: bool,
+    /// Render buffer stop beams at non-map-edge railway termini (e.g. yard sidings).
+    pub draw_buffer_stops: bool,
 
     /// Batch repeated geometry per road (e.g. all sleepers on a road) into `MultiPolygon`
     /// features. Dramatically reduces feature count, JSON size, and rendering time.
@@ -100,6 +107,9 @@ impl RailwayRenderOptions {
                 draw_rails: true,
                 draw_tram_grooves: false,
                 draw_electrification: false,
+                draw_intersection_tracks: true,
+                draw_level_crossing_decks: false,
+                draw_buffer_stops: false,
                 batch_multi_polygons: true,
                 simplify_tolerance_meters: 0.35,
                 sleeper_spacing_meters: 0.0,
@@ -119,6 +129,9 @@ impl RailwayRenderOptions {
                 draw_rails: true,
                 draw_tram_grooves: false,
                 draw_electrification: false,
+                draw_intersection_tracks: true,
+                draw_level_crossing_decks: false,
+                draw_buffer_stops: false,
                 batch_multi_polygons: true,
                 simplify_tolerance_meters: 0.15,
                 sleeper_spacing_meters: 0.0,
@@ -138,6 +151,9 @@ impl RailwayRenderOptions {
                 draw_rails: true,
                 draw_tram_grooves: true,
                 draw_electrification: true,
+                draw_intersection_tracks: true,
+                draw_level_crossing_decks: true,
+                draw_buffer_stops: true,
                 batch_multi_polygons: true,
                 simplify_tolerance_meters: 0.0,
                 sleeper_spacing_meters: 0.0,
@@ -194,6 +210,12 @@ impl StreetNetwork {
                         render_embedded_rails_on_highway(road, kind, gps, opts, &mut features);
                     }
                 }
+            }
+        }
+
+        if opts.draw_intersection_tracks || opts.draw_buffer_stops {
+            for intersection in filter.intersections(self) {
+                render_railway_intersection(self, intersection, gps, opts, &mut features);
             }
         }
 
@@ -772,6 +794,605 @@ fn push_polygons(
     }
 }
 
+/// One railway road's end touching an intersection, with per-track endpoints ordered left-to-right
+/// as seen looking INTO the intersection.
+struct RailArm<'a> {
+    info: &'a RailwayInfo,
+    layer: isize,
+    /// `(endpoint, incoming_unit_dir)` for each parallel track, ordered L->R looking into `i`.
+    tracks: Vec<(Pt2D, (f64, f64))>,
+}
+
+impl<'a> RailArm<'a> {
+    fn from_road(road: &'a Road, info: &'a RailwayInfo, intersection_id: crate::IntersectionID) -> Option<Self> {
+        let at_end = road.dst_i == intersection_id;
+        let center_tracks = compute_track_centers(&road.center_line, info);
+        let mut tracks = Vec::with_capacity(center_tracks.len());
+        for pl in center_tracks {
+            let line = if at_end {
+                pl.last_line()
+            } else {
+                pl.first_line().reversed()
+            };
+            let dx = line.pt2().x() - line.pt1().x();
+            let dy = line.pt2().y() - line.pt1().y();
+            let len = dx.hypot(dy);
+            if len < 1e-6 {
+                continue;
+            }
+            tracks.push((line.pt2(), (dx / len, dy / len)));
+        }
+        if tracks.is_empty() {
+            return None;
+        }
+        if !at_end {
+            tracks.reverse();
+        }
+        Some(Self {
+            info,
+            layer: road.layer,
+            tracks,
+        })
+    }
+
+    fn center_pt(&self) -> Pt2D {
+        let mid = self.tracks.len() / 2;
+        self.tracks[mid].0
+    }
+
+    fn center_dir(&self) -> (f64, f64) {
+        let mid = self.tracks.len() / 2;
+        self.tracks[mid].1
+    }
+}
+
+fn render_railway_intersection(
+    streets: &StreetNetwork,
+    intersection: &Intersection,
+    gps: &GPSBounds,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<Feature>,
+) {
+    // Fast zero-allocation exit for non-railway intersections (95%+ of a typical city).
+    if !intersection
+        .roads
+        .iter()
+        .any(|r| streets.roads[r].railway.is_some())
+    {
+        return;
+    }
+
+    let mut arms: Vec<RailArm<'_>> = Vec::with_capacity(intersection.roads.len());
+    let mut has_non_rail = false;
+
+    for r in &intersection.roads {
+        let road = &streets.roads[r];
+        if let Some(ref info) = road.railway {
+            if !opts.allows_kind(info.kind) || (info.is_tunnel && !opts.include_tunnels) {
+                continue;
+            }
+            if let Some(arm) = RailArm::from_road(road, info, intersection.id) {
+                arms.push(arm);
+            }
+        } else {
+            has_non_rail = true;
+        }
+    }
+
+    if arms.is_empty() {
+        return;
+    }
+
+    let first_idx = out.len();
+    let primary_info = arms[0].info;
+    let primary_layer = arms.iter().map(|a| a.layer).max().unwrap_or(0);
+
+    // Terminus buffer stop on dead-end non-embedded railway stubs (not clipped map edges).
+    if arms.len() == 1 && !has_non_rail {
+        if opts.draw_buffer_stops
+            && intersection.kind != IntersectionKind::MapEdge
+            && !primary_info.embedded
+            && primary_info.kind != RailwayKind::Monorail
+        {
+            if opts.draw_track_bed {
+                let bed_type = surface_bed_type(primary_info.surface);
+                let pts = intersection.polygon.get_outer_ring().points();
+                if pts.len() >= 4 {
+                    let ring: Vec<Vec<f64>> = pts
+                        .iter()
+                        .map(|p| {
+                            let ll = p.to_gps(gps);
+                            vec![ll.x(), ll.y()]
+                        })
+                        .collect();
+                    let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
+                    f.set_property("type", bed_type);
+                    out.push(f);
+                }
+            }
+            let mut stop_polys = Vec::new();
+            let stop_len = primary_info.gauge_meters + 0.45;
+            let stop_thick = 0.42;
+            for &(pt, (ux, uy)) in &arms[0].tracks {
+                let ring = oriented_rect_ring(pt, ux, uy, stop_len, stop_thick, gps);
+                stop_polys.push(vec![ring]);
+            }
+            push_polygons(
+                out,
+                stop_polys,
+                "rail buffer stop",
+                opts.batch_multi_polygons,
+            );
+            stamp_intersection_props(
+                &mut out[first_idx..],
+                intersection.id.0,
+                primary_info,
+                primary_layer,
+                opts.lod,
+            );
+        }
+        return;
+    }
+
+    if !opts.draw_intersection_tracks || arms.len() < 2 {
+        return;
+    }
+
+    let is_pure_rail = !has_non_rail;
+    let is_switch = arms.len() >= 3;
+
+    // On pure railway intersections (switches, seams, crossovers), fill the intersection polygon
+    // with the matching track bed so no black asphalt blob breaks the rail corridor.
+    if is_pure_rail && opts.draw_track_bed && (!primary_info.embedded || opts.draw_embedded_track_bed)
+    {
+        let bed_type = surface_bed_type(primary_info.surface);
+        let pts = intersection.polygon.get_outer_ring().points();
+        if pts.len() >= 4 {
+            let ring: Vec<Vec<f64>> = pts
+                .iter()
+                .map(|p| {
+                    let ll = p.to_gps(gps);
+                    vec![ll.x(), ll.y()]
+                })
+                .collect();
+            let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
+            f.set_property("type", bed_type);
+            out.push(f);
+        }
+    }
+
+    let pairs = pair_railway_arms(&arms);
+    if pairs.is_empty() {
+        stamp_intersection_props(
+            &mut out[first_idx..],
+            intersection.id.0,
+            primary_info,
+            primary_layer,
+            opts.lod,
+        );
+        return;
+    }
+
+    let mut crossing_deck_polys = Vec::new();
+    let mut sleeper_polys = Vec::new();
+    let mut groove_polys = Vec::new();
+    let mut rail_polys = Vec::new();
+    let mut rail_low_polys = Vec::new();
+    let mut beam_polys = Vec::new();
+    let mut third_rail_polys = Vec::new();
+    let mut cable_polys = Vec::new();
+
+    for (ia, ib) in pairs {
+        let a = &arms[ia];
+        let b = &arms[ib];
+        let info = a.info;
+
+        let track_pairs = match_arm_tracks(a, b);
+        for ((pa, da), (pb, db)) in track_pairs {
+            let d = pa.dist_to(pb).inner_meters();
+            if d < 0.05 || d > 80.0 {
+                continue;
+            }
+            // Outgoing tangent at `b` is opposite to `b`'s incoming tangent.
+            let out_dir = (-db.0, -db.1);
+            let Some(curve) = build_connector_polyline(pa, da, pb, out_dir, opts.lod) else {
+                continue;
+            };
+
+            // Rail-road or pedestrian level crossing deck panel (flush concrete/timber flangeway pad).
+            if has_non_rail
+                && opts.draw_level_crossing_decks
+                && !info.embedded
+                && info.kind != RailwayKind::Monorail
+            {
+                if let Some(ring) = polyline_ribbon_ring(&curve, info.gauge_meters + 0.90, gps) {
+                    crossing_deck_polys.push(vec![ring]);
+                }
+            }
+
+            // Sleepers through pure railway seams & switches (not across paved road crossings!).
+            if is_pure_rail && opts.draw_sleepers && should_draw_sleepers(info) {
+                let (spacing, length, width) = sleeper_dimensions(info, opts);
+                // Slightly sparser inside switches to keep overlapping turnouts visually crisp.
+                let eff_spacing = if is_switch { spacing * 1.25 } else { spacing };
+                append_sleeper_rings(&curve, eff_spacing, length, width, gps, &mut sleeper_polys);
+            }
+
+            if !opts.draw_rails {
+                continue;
+            }
+
+            match opts.lod {
+                RailwayLod::Low => {
+                    let low_width = match info.kind {
+                        RailwayKind::Tram => 0.50,
+                        RailwayKind::Miniature => 0.35,
+                        RailwayKind::Monorail => 0.85,
+                        RailwayKind::Rail | RailwayKind::Preserved => 0.75,
+                        _ => 0.65,
+                    };
+                    if let Some(ring) = polyline_ribbon_ring(&curve, low_width, gps) {
+                        rail_low_polys.push(vec![ring]);
+                    }
+                }
+                RailwayLod::Medium | RailwayLod::High => {
+                    if info.kind == RailwayKind::Monorail {
+                        if let Some(ring) = polyline_ribbon_ring(&curve, info.gauge_meters, gps) {
+                            beam_polys.push(vec![ring]);
+                        }
+                    } else {
+                        let rail_w = rail_head_width(info.kind, opts.lod);
+                        let half_gauge = info.gauge_meters / 2.0;
+
+                        // Flangeway grooves on embedded streetcars OR where any rail crosses a road.
+                        if opts.draw_tram_grooves && (info.embedded || has_non_rail) {
+                            let groove_w = rail_w + 0.14;
+                            let groove_off = (half_gauge - 0.03).max(0.05);
+                            for side in [-1.0, 1.0] {
+                                if let Some(shifted) = safe_shift(&curve, side * groove_off) {
+                                    if let Some(ring) =
+                                        polyline_ribbon_ring(&shifted, groove_w, gps)
+                                    {
+                                        groove_polys.push(vec![ring]);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Dual steel running rails.
+                        for side in [-1.0, 1.0] {
+                            if let Some(shifted) = safe_shift(&curve, side * half_gauge) {
+                                if let Some(ring) = polyline_ribbon_ring(&shifted, rail_w, gps) {
+                                    rail_polys.push(vec![ring]);
+                                }
+                            }
+                        }
+
+                        // Conductor rails / funicular cable through pure railway seams (not level crossings).
+                        if opts.draw_electrification && is_pure_rail {
+                            if info.kind == RailwayKind::Funicular {
+                                if let Some(ring) = polyline_ribbon_ring(&curve, 0.08, gps) {
+                                    cable_polys.push(vec![ring]);
+                                }
+                            }
+                            match info.electrification {
+                                Some(RailwayElectrification::ThirdRail) => {
+                                    if let Some(shifted) = safe_shift(&curve, half_gauge + 0.40) {
+                                        if let Some(ring) =
+                                            polyline_ribbon_ring(&shifted, 0.12, gps)
+                                        {
+                                            third_rail_polys.push(vec![ring]);
+                                        }
+                                    }
+                                }
+                                Some(RailwayElectrification::FourthRail) => {
+                                    if let Some(shifted) = safe_shift(&curve, half_gauge + 0.40) {
+                                        if let Some(ring) =
+                                            polyline_ribbon_ring(&shifted, 0.12, gps)
+                                        {
+                                            third_rail_polys.push(vec![ring]);
+                                        }
+                                    }
+                                    if let Some(ring) = polyline_ribbon_ring(&curve, 0.10, gps) {
+                                        third_rail_polys.push(vec![ring]);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let sleeper_type = match (primary_info.kind, primary_info.surface) {
+        (RailwayKind::LightRail | RailwayKind::Subway, _)
+        | (_, RailwaySurface::ConcreteSlab) => "rail sleeper concrete",
+        _ => "rail sleeper",
+    };
+
+    push_polygons(
+        out,
+        crossing_deck_polys,
+        "rail crossing deck",
+        opts.batch_multi_polygons,
+    );
+    push_polygons(out, sleeper_polys, sleeper_type, opts.batch_multi_polygons);
+    push_polygons(out, groove_polys, "tram groove", opts.batch_multi_polygons);
+    push_polygons(out, beam_polys, "monorail beam", opts.batch_multi_polygons);
+    push_polygons(out, rail_low_polys, "rail low", opts.batch_multi_polygons);
+    push_polygons(out, rail_polys, "rail", opts.batch_multi_polygons);
+    push_polygons(
+        out,
+        third_rail_polys,
+        "third rail",
+        opts.batch_multi_polygons,
+    );
+    push_polygons(
+        out,
+        cable_polys,
+        "funicular cable",
+        opts.batch_multi_polygons,
+    );
+
+    stamp_intersection_props(
+        &mut out[first_idx..],
+        intersection.id.0,
+        primary_info,
+        primary_layer,
+        opts.lod,
+    );
+}
+
+fn surface_bed_type(surface: RailwaySurface) -> &'static str {
+    match surface {
+        RailwaySurface::Ballast => "rail ballast",
+        RailwaySurface::Paved => "rail bed paved",
+        RailwaySurface::Grass => "rail bed grass",
+        RailwaySurface::ConcreteSlab => "rail bed concrete",
+        RailwaySurface::BridgeDeck => "rail bridge deck",
+    }
+}
+
+fn stamp_intersection_props(
+    features: &mut [Feature],
+    intersection_id: usize,
+    info: &RailwayInfo,
+    layer: isize,
+    lod: RailwayLod,
+) {
+    let lod_str = lod.as_str();
+    let kind_str = info.kind.as_str();
+    for f in features {
+        f.set_property("railway_kind", kind_str);
+        f.set_property("intersection", intersection_id);
+        f.set_property("layer", layer);
+        f.set_property("lod", lod_str);
+        f.set_property("gauge", info.gauge_meters);
+        if info.embedded {
+            f.set_property("embedded", true);
+        }
+        if info.is_tunnel {
+            f.set_property("tunnel", true);
+        }
+    }
+}
+
+/// Determines which pairs of railway arms at an intersection should be connected by tracks.
+fn pair_railway_arms(arms: &[RailArm<'_>]) -> Vec<(usize, usize)> {
+    if arms.len() == 2 {
+        // Allow ±1 layer difference on 2-arm seams so ground tracks connecting onto bridges/viaducts
+        // or tunnel portals stay continuous without a gap at the abutment.
+        if (arms[0].layer - arms[1].layer).abs() <= 1 && arms[0].info.kind == arms[1].info.kind {
+            return vec![(0, 1)];
+        }
+        return Vec::new();
+    }
+
+    // Check for a clean 4-way diamond crossing (two nearly straight opposite pairs).
+    if arms.len() == 4 {
+        let mut straight_pairs = Vec::new();
+        let mut used = [false; 4];
+        for i in 0..4 {
+            if used[i] {
+                continue;
+            }
+            for j in (i + 1)..4 {
+                if used[j]
+                    || arms[i].layer != arms[j].layer
+                    || arms[i].info.kind != arms[j].info.kind
+                {
+                    continue;
+                }
+                let di = arms[i].center_dir();
+                let dj = arms[j].center_dir();
+                let dot = di.0 * (-dj.0) + di.1 * (-dj.1);
+                if dot > 0.88 {
+                    straight_pairs.push((i, j));
+                    used[i] = true;
+                    used[j] = true;
+                    break;
+                }
+            }
+        }
+        if straight_pairs.len() == 2 {
+            return straight_pairs;
+        }
+    }
+
+    // General case (switches/turnouts, crossovers, wyes, multi-track merges):
+    // Connect every compatible pair where a train can smoothly flow in along `a` and out along `b`.
+    let mut pairs = Vec::new();
+    for i in 0..arms.len() {
+        for j in (i + 1)..arms.len() {
+            if arms[i].layer != arms[j].layer || arms[i].info.kind != arms[j].info.kind {
+                continue;
+            }
+            let pa = arms[i].center_pt();
+            let pb = arms[j].center_pt();
+            let da = arms[i].center_dir();
+            let db = arms[j].center_dir();
+            // Outgoing tangent at `b` is `-db`.
+            let turn_cos = da.0 * (-db.0) + da.1 * (-db.1);
+            // Reject sharp hairpins / two diverging branches leaving the same side of a switch.
+            if turn_cos < -0.15 {
+                continue;
+            }
+            let cx = pb.x() - pa.x();
+            let cy = pb.y() - pa.y();
+            let clen = cx.hypot(cy);
+            if clen < 0.05 {
+                continue;
+            }
+            let (ux, uy) = (cx / clen, cy / clen);
+            let align_a = da.0 * ux + da.1 * uy;
+            let align_b = (-db.0) * ux + (-db.1) * uy;
+            if align_a > 0.2 && align_b > 0.2 {
+                pairs.push((i, j));
+            }
+        }
+    }
+    pairs
+}
+
+/// Pairs parallel tracks between two connected railway arms (handles single-track, equal multi-track,
+/// and transitions such as `tracks=4` meeting `tracks=1`).
+fn match_arm_tracks(a: &RailArm<'_>, b: &RailArm<'_>) -> Vec<((Pt2D, (f64, f64)), (Pt2D, (f64, f64)))> {
+    let na = a.tracks.len();
+    let nb = b.tracks.len();
+    if na == nb {
+        // `a.tracks` is L->R entering `i`; `b.tracks.rev()` is L->R exiting `i`.
+        return a
+            .tracks
+            .iter()
+            .copied()
+            .zip(b.tracks.iter().rev().copied())
+            .collect();
+    }
+    // Unequal track counts: connect each track of the wider arm to the closest track on the other.
+    let mut out = Vec::with_capacity(na.max(nb));
+    if na > nb {
+        for &ta in &a.tracks {
+            let best_b = b
+                .tracks
+                .iter()
+                .copied()
+                .min_by(|x, y| {
+                    ta.0.dist_to(x.0)
+                        .inner_meters()
+                        .total_cmp(&ta.0.dist_to(y.0).inner_meters())
+                })
+                .unwrap();
+            out.push((ta, best_b));
+        }
+    } else {
+        for &tb in &b.tracks {
+            let best_a = a
+                .tracks
+                .iter()
+                .copied()
+                .min_by(|x, y| {
+                    tb.0.dist_to(x.0)
+                        .inner_meters()
+                        .total_cmp(&tb.0.dist_to(y.0).inner_meters())
+                })
+                .unwrap();
+            out.push((best_a, tb));
+        }
+    }
+    out
+}
+
+/// Builds a smooth cubic Bezier polyline connecting `p0` (leaving with unit tangent `t0`) to `p1`
+/// (arriving with unit tangent `t1`), with LOD-adaptive subdivision and a 2-point fast path for
+/// straight tracks.
+fn build_connector_polyline(
+    p0: Pt2D,
+    t0: (f64, f64),
+    p1: Pt2D,
+    t1: (f64, f64),
+    lod: RailwayLod,
+) -> Option<PolyLine> {
+    let dx = p1.x() - p0.x();
+    let dy = p1.y() - p0.y();
+    let dist = dx.hypot(dy);
+    if dist < 0.05 {
+        return None;
+    }
+    let ux = dx / dist;
+    let uy = dy / dist;
+    let align0 = t0.0 * ux + t0.1 * uy;
+    let align1 = t1.0 * ux + t1.1 * uy;
+    let dot = t0.0 * t1.0 + t0.1 * t1.1;
+
+    // Fast path: dead-straight connector needs only 2 vertices!
+    if dot > 0.998 && align0 > 0.998 && align1 > 0.998 {
+        return PolyLine::new(vec![p0, p1]).ok();
+    }
+
+    let handle = (dist * 0.35).min(dist * 0.45);
+    let c1x = p0.x() + t0.0 * handle;
+    let c1y = p0.y() + t0.1 * handle;
+    let c2x = p1.x() - t1.0 * handle;
+    let c2y = p1.y() - t1.1 * handle;
+
+    let steps: usize = match lod {
+        RailwayLod::Low => 4,
+        RailwayLod::Medium => ((dist / 2.5).ceil() as usize).clamp(4, 8),
+        RailwayLod::High => ((dist / 1.5).ceil() as usize).clamp(6, 16),
+    };
+
+    let mut pts = Vec::with_capacity(steps + 1);
+    pts.push(p0);
+    for s in 1..steps {
+        let t = s as f64 / steps as f64;
+        let u = 1.0 - t;
+        let uu = u * u;
+        let tt = t * t;
+        let x = uu * u * p0.x() + 3.0 * uu * t * c1x + 3.0 * u * tt * c2x + tt * t * p1.x();
+        let y = uu * u * p0.y() + 3.0 * uu * t * c1y + 3.0 * u * tt * c2y + tt * t * p1.y();
+        let pt = Pt2D::new(x, y);
+        if pt.dist_to(*pts.last().unwrap()) > Distance::meters(0.02) {
+            pts.push(pt);
+        }
+    }
+    if p1.dist_to(*pts.last().unwrap()) > Distance::meters(0.02) {
+        pts.push(p1);
+    }
+    PolyLine::new(pts).ok()
+}
+
+fn oriented_rect_ring(
+    center: Pt2D,
+    ux: f64,
+    uy: f64,
+    length: f64,
+    thickness: f64,
+    gps: &GPSBounds,
+) -> Vec<Vec<f64>> {
+    let hl = length / 2.0;
+    let hw = thickness / 2.0;
+    let tx = ux * hw;
+    let ty = uy * hw;
+    let nx = -uy * hl;
+    let ny = ux * hl;
+    let cx = center.x();
+    let cy = center.y();
+
+    let c0 = Pt2D::new(cx - tx - nx, cy - ty - ny).to_gps(gps);
+    let c1 = Pt2D::new(cx + tx - nx, cy + ty - ny).to_gps(gps);
+    let c2 = Pt2D::new(cx + tx + nx, cy + ty + ny).to_gps(gps);
+    let c3 = Pt2D::new(cx - tx + nx, cy - ty + ny).to_gps(gps);
+    vec![
+        vec![c0.x(), c0.y()],
+        vec![c1.x(), c1.y()],
+        vec![c2.x(), c2.y()],
+        vec![c3.x(), c3.y()],
+        vec![c0.x(), c0.y()],
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,10 +1483,99 @@ mod tests {
         assert_eq!(low.len(), 2);
         // Medium: ballast + sleepers (batched) + rails (batched)
         assert_eq!(med.len(), 3);
-        // High: ballast + sleepers (batched) + rails (batched) + third rail
-        assert_eq!(high.len(), 4);
+        // High: ballast + sleepers (batched) + rails (batched) + third rail + 2*(terminus bed + buffer stop)
+        assert_eq!(high.len(), 8);
+        // Turning off buffer stops returns to 4 features
+        let mut no_stops = RailwayRenderOptions::for_lod(RailwayLod::High);
+        no_stops.draw_buffer_stops = false;
+        assert_eq!(
+            streets.railway_features(&Filter::All, &no_stops).unwrap().len(),
+            4
+        );
         // Unbatched emits one feature per sleeper -> far more features
         assert!(unbatched.len() > 30);
+    }
+
+    #[test]
+    fn test_intersection_continuity_and_switch_pairing() {
+        let mut streets = StreetNetwork::blank();
+        let mut bounds = GPSBounds::new();
+        bounds.update(LonLat::new(-122.34, 47.62));
+        bounds.update(LonLat::new(-122.33, 47.63));
+        streets.gps_bounds = bounds;
+
+        // 3-way railway switch: west stem into center, diverging east & northeast.
+        let p_w = Pt2D::new(10.0, 20.0);
+        let p_c = Pt2D::new(30.0, 20.0);
+        let p_e = Pt2D::new(50.0, 20.0);
+        let p_ne = Pt2D::new(50.0, 26.0);
+        let iw = streets.insert_intersection(
+            Vec::new(),
+            p_w,
+            IntersectionKind::MapEdge,
+            IntersectionControl::Uncontrolled,
+        );
+        let ic = streets.insert_intersection(
+            Vec::new(),
+            p_c,
+            IntersectionKind::Intersection,
+            IntersectionControl::Uncontrolled,
+        );
+        let ie = streets.insert_intersection(
+            Vec::new(),
+            p_e,
+            IntersectionKind::MapEdge,
+            IntersectionControl::Uncontrolled,
+        );
+        let ine = streets.insert_intersection(
+            Vec::new(),
+            p_ne,
+            IntersectionKind::MapEdge,
+            IntersectionControl::Uncontrolled,
+        );
+
+        let mut tags = Tags::empty();
+        tags.insert("railway", "rail");
+        tags.insert("gauge", "1435");
+        for (a, b, pa, pb) in [(iw, ic, p_w, p_c), (ic, ie, p_c, p_e), (ic, ine, p_c, p_ne)] {
+            let id = streets.next_road_id();
+            let pl = PolyLine::must_new(vec![pa, pb]);
+            streets.insert_road(Road::new(
+                id,
+                Vec::new(),
+                a,
+                b,
+                pl,
+                tags.clone(),
+                &MapConfig::default(),
+            ));
+        }
+
+        let feats = streets
+            .railway_features(
+                &Filter::All,
+                &RailwayRenderOptions::for_lod(RailwayLod::High),
+            )
+            .unwrap();
+        let inter_feats: Vec<_> = feats
+            .iter()
+            .filter(|f| f.property("intersection").is_some())
+            .collect();
+        // Should emit track bed + sleepers + continuous rails across the switch intersection
+        assert!(inter_feats.iter().any(|f| {
+            f.property("type").and_then(|v| v.as_str()) == Some("rail ballast")
+        }));
+        assert!(inter_feats
+            .iter()
+            .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail")));
+
+        // Disabling intersection tracks removes all intersection features (map edges have no buffer stops)
+        let mut no_inter = RailwayRenderOptions::for_lod(RailwayLod::High);
+        no_inter.draw_intersection_tracks = false;
+        let feats_no_inter = streets.railway_features(&Filter::All, &no_inter).unwrap();
+        assert!(feats_no_inter
+            .iter()
+            .all(|f| f.property("intersection").is_none()));
     }
 
     #[test]
