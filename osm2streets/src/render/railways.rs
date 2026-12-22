@@ -2658,6 +2658,48 @@ mod tests {
             .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
             .collect();
         assert_eq!(tram_types, vec!["tram map casing", "tram map line"]);
+
+        // Bridge railway in Cartographic & TransitMap emits bridge deck mask + flanking bridge casings + flared abutments
+        let mut br_tags = Tags::empty();
+        br_tags.insert("railway", "rail");
+        br_tags.insert("bridge", "viaduct");
+        let br_net = make_single_road_network(br_tags, 30.0);
+        let br_carto = br_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::cartographic(RailwayLod::Medium))
+            .unwrap();
+        let br_types: Vec<_> = br_carto
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(br_types.contains(&"rail map bridge deck"));
+        assert!(br_types.contains(&"rail map bridge"));
+        // 2 parallel bridge rails + 4 flared abutment wings (2 per terminus end) = 6 rings
+        let br_feat = br_carto
+            .iter()
+            .find(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail map bridge"))
+            .unwrap();
+        match &br_feat.geometry.as_ref().unwrap().value {
+            geojson::Value::MultiPolygon(polys) => assert_eq!(polys.len(), 6),
+            _ => panic!("expected MultiPolygon with 2 bridge rails + 4 abutment wings"),
+        }
+
+        // World-coordinate phase locking: two halves of a straight track digitized in OPPOSITE
+        // directions produce identical dash sets (zero double-white seam merger!).
+        let mut bounds = GPSBounds::new();
+        bounds.update(LonLat::new(-122.34, 47.62));
+        bounds.update(LonLat::new(-122.33, 47.63));
+        let proj = GpsProjector::new(&bounds, 7);
+        let fwd = PolyLine::must_new(vec![Pt2D::new(10.0, 20.0), Pt2D::new(35.0, 20.0)]);
+        let rev = PolyLine::must_new(vec![Pt2D::new(35.0, 20.0), Pt2D::new(10.0, 20.0)]);
+        let mut p_fwd = FlatPolygons::new();
+        let mut p_rev = FlatPolygons::new();
+        crate::render::railways_map_styles::append_dash_rings(&fwd, 3.8, 3.8, 0.6, &proj, &mut p_fwd);
+        crate::render::railways_map_styles::append_dash_rings(&rev, 3.8, 3.8, 0.6, &proj, &mut p_rev);
+        assert_eq!(
+            p_fwd.len(),
+            p_rev.len(),
+            "Phase-locked dashes must emit the same dash count regardless of digitization direction"
+        );
     }
 
     #[test]

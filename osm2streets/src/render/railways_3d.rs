@@ -685,7 +685,10 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "catenary wire" => (5.45, 0.05, "copper_wire"),
         "catenary messenger" => (6.08, 0.04, "copper_wire"),
         "rail low" => (0.02, 0.08, "steel"),
-        "rail map casing" | "tram map casing" | "transit map halo" => (0.01, 0.01, "map_casing"),
+        "rail map bridge deck" => (0.005, 0.008, "map_casing"),
+        "rail map casing" | "tram map casing" | "transit map halo" | "rail map bridge" => {
+            (0.01, 0.01, "map_casing")
+        }
         "rail map line" | "tram map line" | "transit map line" => (0.02, 0.015, "map_line"),
         "rail map dash" | "rail map tick" | "tram map tick" | "transit map highlight" => {
             (0.035, 0.015, "map_accent")
