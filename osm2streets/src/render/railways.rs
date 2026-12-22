@@ -3,7 +3,7 @@ use geojson::{Feature, Geometry, Value as GeoValue};
 use geom::{Distance, GPSBounds, PolyLine, Pt2D};
 use serde::{Deserialize, Serialize};
 
-use super::{serialize_features, Filter};
+use super::Filter;
 use crate::railway::{RailwayElectrification, RailwayInfo, RailwayKind, RailwaySurface};
 use crate::{Intersection, IntersectionKind, LaneType, Road, StreetNetwork};
 
@@ -146,6 +146,11 @@ pub struct RailwayRenderOptions {
     /// Batch repeated geometry per road (e.g. all sleepers on a road) into `MultiPolygon`
     /// features. Dramatically reduces feature count, JSON size, and rendering time.
     pub batch_multi_polygons: bool,
+    /// Emit compact single-line GeoJSON instead of pretty-printed indented JSON.
+    /// Dramatically reduces output size and serialization time (especially at High & CloseUp3D).
+    pub compact_geojson: bool,
+    /// Decimal places for rounding GPS coordinates (`7` ≈ 1.1 cm, `8` ≈ 1.1 mm, `0` = full f64).
+    pub coordinate_precision_decimals: u8,
     /// Ramer-Douglas-Peucker simplification tolerance in metres before shifting/polygonizing.
     /// Set to `0.0` to disable extra simplification.
     pub simplify_tolerance_meters: f64,
@@ -199,6 +204,8 @@ impl RailwayRenderOptions {
                 draw_bridge_parapets: false,
                 draw_crossing_posts: false,
                 batch_multi_polygons: true,
+                compact_geojson: true,
+                coordinate_precision_decimals: 7,
                 simplify_tolerance_meters: 0.35,
                 sleeper_spacing_meters: 0.0,
             },
@@ -232,6 +239,8 @@ impl RailwayRenderOptions {
                 draw_bridge_parapets: false,
                 draw_crossing_posts: false,
                 batch_multi_polygons: true,
+                compact_geojson: true,
+                coordinate_precision_decimals: 7,
                 simplify_tolerance_meters: 0.15,
                 sleeper_spacing_meters: 0.0,
             },
@@ -265,6 +274,8 @@ impl RailwayRenderOptions {
                 draw_bridge_parapets: false,
                 draw_crossing_posts: false,
                 batch_multi_polygons: true,
+                compact_geojson: true,
+                coordinate_precision_decimals: 7,
                 simplify_tolerance_meters: 0.0,
                 sleeper_spacing_meters: 0.0,
             },
@@ -298,6 +309,8 @@ impl RailwayRenderOptions {
                 draw_bridge_parapets: true,
                 draw_crossing_posts: true,
                 batch_multi_polygons: true,
+                compact_geojson: true,
+                coordinate_precision_decimals: 8,
                 simplify_tolerance_meters: 0.0,
                 sleeper_spacing_meters: 0.0,
             },
@@ -358,6 +371,68 @@ impl RailwayRenderOptions {
     }
 }
 
+/// Precomputed affine map-space `(x, y)` -> GPS `(lon, lat)` projector.
+///
+/// `geom::GPSBounds::convert_back_xy` recomputes two Haversine geodesic distances
+/// (`get_max_world_pt`) on every vertex call. Computing these scale factors once per render
+/// eliminates tens of thousands of trig evaluations while remaining mathematically identical.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GpsProjector {
+    min_lon: f64,
+    max_lat: f64,
+    lon_per_m: f64,
+    lat_per_m: f64,
+    /// `0.0` disables rounding; otherwise `10^decimals` (e.g. `1e7` ≈ 1.1 cm, `1e8` ≈ 1.1 mm).
+    round_scale: f64,
+}
+
+impl GpsProjector {
+    pub(super) fn new(gps: &GPSBounds, precision_decimals: u8) -> Self {
+        let max_pt = gps.get_max_world_pt();
+        let width = max_pt.x();
+        let height = max_pt.y();
+        let lon_per_m = if width > 0.0 {
+            (gps.max_lon - gps.min_lon) / width
+        } else {
+            0.0
+        };
+        let lat_per_m = if height > 0.0 {
+            (gps.max_lat - gps.min_lat) / height
+        } else {
+            0.0
+        };
+        let round_scale = if precision_decimals == 0 {
+            0.0
+        } else {
+            10f64.powi(precision_decimals.min(10) as i32)
+        };
+        Self {
+            min_lon: gps.min_lon,
+            max_lat: gps.max_lat,
+            lon_per_m,
+            lat_per_m,
+            round_scale,
+        }
+    }
+
+    #[inline]
+    pub(super) fn project_xy(&self, x: f64, y: f64) -> [f64; 2] {
+        let mut lon = self.min_lon + x * self.lon_per_m;
+        let mut lat = self.max_lat - y * self.lat_per_m;
+        if self.round_scale > 0.0 {
+            lon = (lon * self.round_scale).round() / self.round_scale;
+            lat = (lat * self.round_scale).round() / self.round_scale;
+        }
+        [lon, lat]
+    }
+
+    #[inline]
+    pub(super) fn project_vec(&self, x: f64, y: f64) -> Vec<f64> {
+        let [lon, lat] = self.project_xy(x, y);
+        vec![lon, lat]
+    }
+}
+
 impl StreetNetwork {
     /// Generates GeoJSON for streetcars and all other railways according to `opts` (LOD & flags).
     pub fn to_railways_geojson(
@@ -365,7 +440,17 @@ impl StreetNetwork {
         filter: &Filter,
         opts: &RailwayRenderOptions,
     ) -> Result<String> {
-        serialize_features(self.railway_features(filter, opts)?)
+        let features = self.railway_features(filter, opts)?;
+        let gj = geojson::GeoJson::from(geojson::FeatureCollection {
+            bbox: None,
+            features,
+            foreign_members: None,
+        });
+        if opts.compact_geojson {
+            Ok(serde_json::to_string(&gj)?)
+        } else {
+            Ok(serde_json::to_string_pretty(&gj)?)
+        }
     }
 
     /// Feature-list renderer for streetcars and other railways, supporting styles, LODs, and flags.
@@ -375,7 +460,8 @@ impl StreetNetwork {
         opts: &RailwayRenderOptions,
     ) -> Result<Vec<Feature>> {
         let mut features = Vec::new();
-        let gps = &self.gps_bounds;
+        let proj = GpsProjector::new(&self.gps_bounds, opts.coordinate_precision_decimals);
+        let gps = &proj;
         let is_map_style = opts.style != RailwayStyle::Realistic;
 
         let mut explicit_rail_roads: Vec<&Road> = Vec::new();
@@ -491,7 +577,7 @@ fn point_to_segment_dist_sq(p: Pt2D, a: Pt2D, b: Pt2D) -> f64 {
 fn render_railway_road(
     road: &Road,
     info: &RailwayInfo,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
@@ -527,6 +613,11 @@ fn render_railway_road(
             let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
             f.set_property("type", bed_type);
             out.push(f);
+        }
+        if info.surface == RailwaySurface::Grass
+            && matches!(opts.lod, RailwayLod::High | RailwayLod::CloseUp3D)
+        {
+            super::railways_3d::append_grass_borders(&center, bed_width, gps, opts, out);
         }
     }
 
@@ -765,7 +856,7 @@ fn render_railway_road(
 fn render_embedded_rails_on_highway(
     road: &Road,
     kind: RailwayKind,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
@@ -1027,7 +1118,7 @@ pub(super) fn offset_ribbon_ring(
     pl: &PolyLine,
     offset_meters: f64,
     width_meters: f64,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
 ) -> Option<Vec<Vec<f64>>> {
     let pts = pl.points();
     if pts.len() < 2 || width_meters <= 0.0 {
@@ -1080,14 +1171,12 @@ pub(super) fn offset_ribbon_ring(
     for i in 0..n {
         let p = clean_pts[i];
         let (mx, my) = miters[i];
-        let ll = Pt2D::new(p.x() + mx * d_left, p.y() + my * d_left).to_gps(gps);
-        ring.push(vec![ll.x(), ll.y()]);
+        ring.push(gps.project_vec(p.x() + mx * d_left, p.y() + my * d_left));
     }
     for i in (0..n).rev() {
         let p = clean_pts[i];
         let (mx, my) = miters[i];
-        let ll = Pt2D::new(p.x() + mx * d_right, p.y() + my * d_right).to_gps(gps);
-        ring.push(vec![ll.x(), ll.y()]);
+        ring.push(gps.project_vec(p.x() + mx * d_right, p.y() + my * d_right));
     }
     if let Some(first) = ring.first().cloned() {
         ring.push(first);
@@ -1103,7 +1192,7 @@ pub(super) fn offset_ribbon_ring(
 pub(super) fn polyline_ribbon_ring(
     pl: &PolyLine,
     width_meters: f64,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
 ) -> Option<Vec<Vec<f64>>> {
     offset_ribbon_ring(pl, 0.0, width_meters, gps)
 }
@@ -1116,7 +1205,7 @@ pub(super) fn append_sleeper_rings(
     spacing: f64,
     length: f64,
     width: f64,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     out_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
 ) {
     let total_len = track.length().inner_meters();
@@ -1161,17 +1250,17 @@ pub(super) fn append_sleeper_rings(
                 let cx = p0.x() + ux * along;
                 let cy = p0.y() + uy * along;
 
-                let c0 = Pt2D::new(cx - tx - nx, cy - ty - ny).to_gps(gps);
-                let c1 = Pt2D::new(cx + tx - nx, cy + ty - ny).to_gps(gps);
-                let c2 = Pt2D::new(cx + tx + nx, cy + ty + ny).to_gps(gps);
-                let c3 = Pt2D::new(cx - tx + nx, cy - ty + ny).to_gps(gps);
+                let c0 = gps.project_xy(cx - tx - nx, cy - ty - ny);
+                let c1 = gps.project_xy(cx + tx - nx, cy + ty - ny);
+                let c2 = gps.project_xy(cx + tx + nx, cy + ty + ny);
+                let c3 = gps.project_xy(cx - tx + nx, cy - ty + ny);
 
                 out_polys.push(vec![vec![
-                    vec![c0.x(), c0.y()],
-                    vec![c1.x(), c1.y()],
-                    vec![c2.x(), c2.y()],
-                    vec![c3.x(), c3.y()],
-                    vec![c0.x(), c0.y()],
+                    vec![c0[0], c0[1]],
+                    vec![c1[0], c1[1]],
+                    vec![c2[0], c2[1]],
+                    vec![c3[0], c3[1]],
+                    vec![c0[0], c0[1]],
                 ]]);
                 next_sleeper += spacing;
             }
@@ -1264,7 +1353,7 @@ impl<'a> RailArm<'a> {
 fn render_railway_intersection(
     streets: &StreetNetwork,
     intersection: &Intersection,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
@@ -1322,13 +1411,8 @@ fn render_railway_intersection(
                 let bed_type = surface_bed_type(primary_info.surface);
                 let pts = intersection.polygon.get_outer_ring().points();
                 if pts.len() >= 4 {
-                    let ring: Vec<Vec<f64>> = pts
-                        .iter()
-                        .map(|p| {
-                            let ll = p.to_gps(gps);
-                            vec![ll.x(), ll.y()]
-                        })
-                        .collect();
+                    let ring: Vec<Vec<f64>> =
+                        pts.iter().map(|p| gps.project_vec(p.x(), p.y())).collect();
                     let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
                     f.set_property("type", bed_type);
                     out.push(f);
@@ -1378,13 +1462,8 @@ fn render_railway_intersection(
         let bed_type = surface_bed_type(primary_info.surface);
         let pts = intersection.polygon.get_outer_ring().points();
         if pts.len() >= 4 {
-            let ring: Vec<Vec<f64>> = pts
-                .iter()
-                .map(|p| {
-                    let ll = p.to_gps(gps);
-                    vec![ll.x(), ll.y()]
-                })
-                .collect();
+            let ring: Vec<Vec<f64>> =
+                pts.iter().map(|p| gps.project_vec(p.x(), p.y())).collect();
             let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
             f.set_property("type", bed_type);
             out.push(f);
@@ -1410,6 +1489,7 @@ fn render_railway_intersection(
     }
 
     let mut crossing_deck_polys = Vec::new();
+    let mut crossing_tactile_polys = Vec::new();
     let mut sleeper_polys = Vec::new();
     let mut fastener_polys = Vec::new();
     let mut apron_polys = Vec::new();
@@ -1455,8 +1535,22 @@ fn render_railway_intersection(
                 && !info.embedded
                 && info.kind != RailwayKind::Monorail
             {
-                if let Some(ring) = polyline_ribbon_ring(&curve, info.gauge_meters + 0.90, gps) {
+                let deck_w = info.gauge_meters + 0.90;
+                if let Some(ring) = polyline_ribbon_ring(&curve, deck_w, gps) {
                     crossing_deck_polys.push(vec![ring]);
+                }
+                // On pedestrian crossings, add safety-yellow tactile warning strips along both
+                // outer edges of the crossing deck.
+                if !has_driveable_road {
+                    let tactile_w = 0.24;
+                    let tactile_off = deck_w * 0.5 - tactile_w * 0.55;
+                    for side in [-1.0, 1.0] {
+                        if let Some(ring) =
+                            offset_ribbon_ring(&curve, side * tactile_off, tactile_w, gps)
+                        {
+                            crossing_tactile_polys.push(vec![ring]);
+                        }
+                    }
                 }
             }
 
@@ -1626,6 +1720,12 @@ fn render_railway_intersection(
         out,
         crossing_deck_polys,
         "rail crossing deck",
+        opts.batch_multi_polygons,
+    );
+    push_polygons(
+        out,
+        crossing_tactile_polys,
+        "rail crossing tactile",
         opts.batch_multi_polygons,
     );
     push_polygons(out, sleeper_polys, sleeper_type, opts.batch_multi_polygons);
@@ -1913,7 +2013,7 @@ pub(super) fn oriented_rect_ring(
     uy: f64,
     length: f64,
     thickness: f64,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
 ) -> Vec<Vec<f64>> {
     let hl = length / 2.0;
     let hw = thickness / 2.0;
@@ -1924,16 +2024,16 @@ pub(super) fn oriented_rect_ring(
     let cx = center.x();
     let cy = center.y();
 
-    let c0 = Pt2D::new(cx - tx - nx, cy - ty - ny).to_gps(gps);
-    let c1 = Pt2D::new(cx + tx - nx, cy + ty - ny).to_gps(gps);
-    let c2 = Pt2D::new(cx + tx + nx, cy + ty + ny).to_gps(gps);
-    let c3 = Pt2D::new(cx - tx + nx, cy - ty + ny).to_gps(gps);
+    let c0 = gps.project_xy(cx - tx - nx, cy - ty - ny);
+    let c1 = gps.project_xy(cx + tx - nx, cy + ty - ny);
+    let c2 = gps.project_xy(cx + tx + nx, cy + ty + ny);
+    let c3 = gps.project_xy(cx - tx + nx, cy - ty + ny);
     vec![
-        vec![c0.x(), c0.y()],
-        vec![c1.x(), c1.y()],
-        vec![c2.x(), c2.y()],
-        vec![c3.x(), c3.y()],
-        vec![c0.x(), c0.y()],
+        vec![c0[0], c0[1]],
+        vec![c1[0], c1[1]],
+        vec![c2[0], c2[1]],
+        vec![c3[0], c3[1]],
+        vec![c0[0], c0[1]],
     ]
 }
 
@@ -2387,5 +2487,55 @@ mod tests {
             .find(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail"))
             .unwrap();
         assert!(tram_rail.property("base_height_m").unwrap().as_f64().unwrap() < 0.05);
+    }
+
+    #[test]
+    fn test_gps_projector_compact_geojson_and_grass_borders() {
+        let mut bounds = GPSBounds::new();
+        bounds.update(LonLat::new(-122.34, 47.62));
+        bounds.update(LonLat::new(-122.33, 47.63));
+
+        // 1. Unrounded GpsProjector matches geom's Pt2D::to_gps to floating-point accuracy
+        let exact = GpsProjector::new(&bounds, 0);
+        for (x, y) in [(0.0, 0.0), (123.45, 67.89), (512.0, 800.25)] {
+            let expected = Pt2D::new(x, y).to_gps(&bounds);
+            let [lon, lat] = exact.project_xy(x, y);
+            assert!((lon - expected.x()).abs() < 1e-12);
+            assert!((lat - expected.y()).abs() < 1e-12);
+        }
+
+        // 2. Rounded GpsProjector stays within 1e-7 deg (~1.1 cm)
+        let rounded = GpsProjector::new(&bounds, 7);
+        let expected = Pt2D::new(123.45, 67.89).to_gps(&bounds);
+        let [rlon, rlat] = rounded.project_xy(123.45, 67.89);
+        assert!((rlon - expected.x()).abs() <= 1e-7);
+        assert!((rlat - expected.y()).abs() <= 1e-7);
+
+        // 3. Compact GeoJSON is significantly smaller than pretty-printed JSON and stays valid
+        let mut rail_tags = Tags::empty();
+        rail_tags.insert("railway", "rail");
+        let net = make_single_road_network(rail_tags, 40.0);
+        let compact_opts = RailwayRenderOptions::for_lod(RailwayLod::High);
+        let mut pretty_opts = compact_opts.clone();
+        pretty_opts.compact_geojson = false;
+        let compact_json = net.to_railways_geojson(&Filter::All, &compact_opts).unwrap();
+        let pretty_json = net.to_railways_geojson(&Filter::All, &pretty_opts).unwrap();
+        assert!(compact_json.len() * 2 < pretty_json.len());
+        assert!(serde_json::from_str::<serde_json::Value>(&compact_json).is_ok());
+
+        // 4. Grassy tramway emits concrete curb edging ("rail grass border") at High/CloseUp3D
+        let mut grass_tags = Tags::empty();
+        grass_tags.insert("railway", "tram");
+        grass_tags.insert("surface", "grass");
+        let grass_net = make_single_road_network(grass_tags, 30.0);
+        let grass_feats = grass_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        assert!(grass_feats
+            .iter()
+            .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail bed grass")));
+        assert!(grass_feats
+            .iter()
+            .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail grass border")));
     }
 }
