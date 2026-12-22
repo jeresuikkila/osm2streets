@@ -1,14 +1,14 @@
 use geom::{PolyLine, Pt2D};
 
 use super::railways::{
-    append_sleeper_rings, build_connector_polyline, compute_track_centers,
+    append_oriented_rect, build_connector_polyline, compute_track_centers,
     extend_center_for_map_edges, match_arm_tracks, maybe_simplify, pair_railway_arms,
     stamp_intersection_props, CartographicPattern, GpsProjector, RailArm, RailwayLod,
     RailwayRenderOptions, RailwayStyle, RibbonSpine,
 };
 use super::railways_geojson::{push_flat_polygons, FlatPolygons, RailFeature};
 use crate::railway::{RailwayInfo, RailwayKind};
-use crate::{Intersection, LaneType, Road, StreetNetwork};
+use crate::{Intersection, IntersectionKind, LaneType, Road, StreetNetwork};
 
 /// Renders a railway road in `Cartographic` or `TransitMap` map style.
 pub(super) fn render_map_style_road(
@@ -32,6 +32,8 @@ pub(super) fn render_map_style_road(
     let first_idx = out.len();
     let track_centers = compute_track_centers(&center, info);
 
+    let mut bridge_decks = FlatPolygons::new();
+    let mut bridge_casings = FlatPolygons::new();
     let mut casings = FlatPolygons::new();
     let mut lines = FlatPolygons::new();
     let mut dashes = FlatPolygons::new();
@@ -42,6 +44,20 @@ pub(super) fn render_map_style_road(
     let mut transit_halos = FlatPolygons::new();
     let mut transit_lines = FlatPolygons::new();
     let mut transit_highlights = FlatPolygons::new();
+
+    if opts.draw_rails && info.is_bridge && !info.embedded && !info.is_tunnel {
+        append_map_bridge_casings(
+            streets,
+            road,
+            &center,
+            info,
+            track_centers.len(),
+            gps,
+            opts,
+            &mut bridge_decks,
+            &mut bridge_casings,
+        );
+    }
 
     for track in &track_centers {
         emit_map_track_geometry(
@@ -68,6 +84,8 @@ pub(super) fn render_map_style_road(
     flush_map_buckets(
         out,
         opts.batch_multi_polygons,
+        bridge_decks,
+        bridge_casings,
         casings,
         lines,
         dashes,
@@ -165,6 +183,8 @@ pub(super) fn render_map_style_embedded_highway(
     flush_map_buckets(
         out,
         opts.batch_multi_polygons,
+        FlatPolygons::new(),
+        FlatPolygons::new(),
         casings,
         lines,
         dashes,
@@ -226,6 +246,7 @@ pub(super) fn render_map_style_intersection(
     }
 
     let mut arms: Vec<RailArm<'_>> = Vec::with_capacity(intersection.roads.len());
+    let mut has_non_rail = false;
     for r in &intersection.roads {
         let road = &streets.roads[r];
         if let Some(ref info) = road.railway {
@@ -235,6 +256,8 @@ pub(super) fn render_map_style_intersection(
             if let Some(arm) = RailArm::from_road(road, info, intersection.id) {
                 arms.push(arm);
             }
+        } else {
+            has_non_rail = true;
         }
     }
 
@@ -250,7 +273,10 @@ pub(super) fn render_map_style_intersection(
     let first_idx = out.len();
     let primary_info = arms[0].info;
     let primary_layer = arms.iter().map(|a| a.layer).max().unwrap_or(0);
+    let all_bridge = !has_non_rail && arms.iter().all(|a| a.info.is_bridge && !a.info.embedded);
 
+    let mut bridge_decks = FlatPolygons::new();
+    let mut bridge_casings = FlatPolygons::new();
     let mut casings = FlatPolygons::new();
     let mut lines = FlatPolygons::new();
     let mut dashes = FlatPolygons::new();
@@ -261,6 +287,18 @@ pub(super) fn render_map_style_intersection(
     let mut transit_halos = FlatPolygons::new();
     let mut transit_lines = FlatPolygons::new();
     let mut transit_highlights = FlatPolygons::new();
+
+    if all_bridge && opts.draw_rails {
+        let pts = intersection.polygon.get_outer_ring().points();
+        if pts.len() >= 4 {
+            let start = bridge_decks.coords.len();
+            bridge_decks.coords.reserve(pts.len());
+            for p in pts {
+                bridge_decks.coords.push(gps.project_xy(p.x(), p.y()));
+            }
+            bridge_decks.finish_ring(start);
+        }
+    }
 
     for (ia, ib) in pairs {
         let a = &arms[ia];
@@ -275,6 +313,15 @@ pub(super) fn render_map_style_intersection(
             let Some(curve) = build_connector_polyline(pa, da, pb, out_dir, opts.lod) else {
                 continue;
             };
+            if all_bridge && arms.len() == 2 && opts.draw_rails {
+                if let Some(spine) = RibbonSpine::from_polyline(&curve) {
+                    let half_w = map_bridge_half_width(info, 1, opts);
+                    let line_w = map_bridge_casing_width(opts.lod);
+                    for side in [-1.0, 1.0] {
+                        spine.append_offset_ring(side * half_w, line_w, gps, &mut bridge_casings);
+                    }
+                }
+            }
             emit_map_track_geometry(
                 &curve,
                 info.kind,
@@ -300,6 +347,8 @@ pub(super) fn render_map_style_intersection(
     flush_map_buckets(
         out,
         opts.batch_multi_polygons,
+        bridge_decks,
+        bridge_casings,
         casings,
         lines,
         dashes,
@@ -322,6 +371,119 @@ pub(super) fn render_map_style_intersection(
     );
     for f in &mut out[first_idx..] {
         f.style = Some(style_str);
+    }
+}
+
+fn map_bridge_half_width(
+    info: &RailwayInfo,
+    num_tracks: usize,
+    opts: &RailwayRenderOptions,
+) -> f64 {
+    let track_span = if num_tracks > 1 {
+        let spacing = (info.gauge_meters + 1.8).max(3.2);
+        (num_tracks - 1) as f64 * spacing
+    } else {
+        0.0
+    };
+    let margin = match (opts.style, opts.cartographic_pattern, opts.lod) {
+        (RailwayStyle::Cartographic, CartographicPattern::CrossTicks, RailwayLod::Low) => 1.50,
+        (RailwayStyle::Cartographic, CartographicPattern::CrossTicks, _) => 1.35,
+        (RailwayStyle::Cartographic, _, RailwayLod::Low) => 1.25,
+        (RailwayStyle::Cartographic, _, _) => 1.10,
+        (RailwayStyle::TransitMap, _, RailwayLod::Low) => 1.30,
+        (RailwayStyle::TransitMap, _, _) => 1.15,
+        _ => 1.15,
+    };
+    track_span * 0.5 + margin
+}
+
+fn map_bridge_casing_width(lod: RailwayLod) -> f64 {
+    match lod {
+        RailwayLod::Low => 0.34,
+        RailwayLod::Medium => 0.28,
+        RailwayLod::High | RailwayLod::CloseUp3D => 0.24,
+    }
+}
+
+/// Emits classic cartographic bridge deck masks, flanking bridge parapet casing lines, and
+/// 45-degree flared abutment wing-walls at true bridge-to-ground transitions.
+#[allow(clippy::too_many_arguments)]
+fn append_map_bridge_casings(
+    streets: &StreetNetwork,
+    road: &Road,
+    center: &PolyLine,
+    info: &RailwayInfo,
+    num_tracks: usize,
+    gps: &GpsProjector,
+    opts: &RailwayRenderOptions,
+    bridge_decks: &mut FlatPolygons,
+    bridge_casings: &mut FlatPolygons,
+) {
+    let Some(spine) = RibbonSpine::from_polyline(center) else {
+        return;
+    };
+    let half_w = map_bridge_half_width(info, num_tracks, opts);
+    let line_w = map_bridge_casing_width(opts.lod);
+
+    spine.append_centered_ring(half_w * 2.0, gps, bridge_decks);
+    for side in [-1.0, 1.0] {
+        spine.append_offset_ring(side * half_w, line_w, gps, bridge_casings);
+    }
+
+    // Add 45-degree flared abutment wing-walls only at genuine bridge-to-ground transitions
+    // (never at MapEdge boundaries or mid-viaduct bridge-to-bridge seams).
+    let wing_len = match opts.lod {
+        RailwayLod::Low => 1.35,
+        RailwayLod::Medium => 1.15,
+        RailwayLod::High | RailwayLod::CloseUp3D => 1.00,
+    };
+    let ends = [
+        (road.src_i, center.first_line().reversed()),
+        (road.dst_i, center.last_line()),
+    ];
+    for (inter_id, outward_line) in ends {
+        let inter = &streets.intersections[&inter_id];
+        if inter.kind == IntersectionKind::MapEdge {
+            continue;
+        }
+        let continues_on_bridge = inter.roads.iter().any(|&r| {
+            r != road.id
+                && streets.roads[&r]
+                    .railway
+                    .as_ref()
+                    .is_some_and(|ri| ri.is_bridge)
+        });
+        if continues_on_bridge {
+            continue;
+        }
+        let dx = outward_line.pt2().x() - outward_line.pt1().x();
+        let dy = outward_line.pt2().y() - outward_line.pt1().y();
+        let len = dx.hypot(dy);
+        if len < 1e-6 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let nx = -uy;
+        let ny = ux;
+        let end_pt = outward_line.pt2();
+
+        const S45: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        for side in [-1.0, 1.0] {
+            let corner = Pt2D::new(
+                end_pt.x() + nx * (side * half_w),
+                end_pt.y() + ny * (side * half_w),
+            );
+            // Wing flares outward at 45 degrees: `(ux + side * nx) / sqrt(2)`.
+            let wx = (ux + side * nx) * S45;
+            let wy = (uy + side * ny) * S45;
+            let mid = Pt2D::new(
+                corner.x() + wx * (wing_len * 0.5),
+                corner.y() + wy * (wing_len * 0.5),
+            );
+            // `append_oriented_rect` puts `thickness` along `(wx, wy)` and `length` perpendicular.
+            append_oriented_rect(mid, wx, wy, line_w, wing_len, gps, bridge_casings);
+        }
     }
 }
 
@@ -410,7 +572,7 @@ fn emit_cartographic_track(
                 if let Some(spine) = RibbonSpine::from_polyline(track) {
                     spine.append_centered_ring(spine_w, gps, b.tram_lines);
                 }
-                append_sleeper_rings(track, tick_spacing, tick_len, tick_w, gps, b.ticks);
+                append_phase_locked_ticks(track, tick_spacing, tick_len, tick_w, gps, b.ticks);
             }
         }
         return;
@@ -457,7 +619,7 @@ fn emit_cartographic_track(
             if let Some(spine) = RibbonSpine::from_polyline(track) {
                 spine.append_centered_ring(spine_w, gps, b.lines);
             }
-            append_sleeper_rings(track, spacing, tick_len, tick_w, gps, b.ticks);
+            append_phase_locked_ticks(track, spacing, tick_len, tick_w, gps, b.ticks);
         }
     }
 }
@@ -509,6 +671,8 @@ fn emit_transit_map_track(
 fn flush_map_buckets(
     out: &mut Vec<RailFeature>,
     batch: bool,
+    bridge_decks: FlatPolygons,
+    bridge_casings: FlatPolygons,
     casings: FlatPolygons,
     lines: FlatPolygons,
     dashes: FlatPolygons,
@@ -520,9 +684,11 @@ fn flush_map_buckets(
     transit_lines: FlatPolygons,
     transit_highlights: FlatPolygons,
 ) {
+    push_flat_polygons(out, bridge_decks, "rail map bridge deck", batch);
     push_flat_polygons(out, casings, "rail map casing", batch);
     push_flat_polygons(out, tram_casings, "tram map casing", batch);
     push_flat_polygons(out, transit_halos, "transit map halo", batch);
+    push_flat_polygons(out, bridge_casings, "rail map bridge", batch);
     push_flat_polygons(out, lines, "rail map line", batch);
     push_flat_polygons(out, tram_lines, "tram map line", batch);
     push_flat_polygons(out, transit_lines, "transit map line", batch);
@@ -532,7 +698,41 @@ fn flush_map_buckets(
     push_flat_polygons(out, tunnels, "rail map tunnel", batch);
 }
 
-/// Single-pass O(V + D) curve-following dash polygon generator directly into `FlatPolygons`.
+/// Snaps a polyline's dominant chord direction to one of 4 global canonical axes (0°, 45°, 90°,
+/// 135°). Adjacent OSM ways and parallel tracks in the same corridor sector share the exact same
+/// world coordinate projection, locking alternating dashes and cross-ticks seamlessly across seams
+/// regardless of way digitization direction.
+fn nearest_corridor_axis(pts: &[Pt2D]) -> (f64, f64) {
+    let mut dx = pts[pts.len() - 1].x() - pts[0].x();
+    let mut dy = pts[pts.len() - 1].y() - pts[0].y();
+    if dx.hypot(dy) < 1e-4 {
+        for w in pts.windows(2) {
+            let sx = w[1].x() - w[0].x();
+            let sy = w[1].y() - w[0].y();
+            if sx.hypot(sy) > 1e-4 {
+                dx = sx;
+                dy = sy;
+                break;
+            }
+        }
+    }
+    const S45: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    const AXES: [(f64, f64); 4] = [(1.0, 0.0), (S45, S45), (0.0, 1.0), (-S45, S45)];
+    let mut best = AXES[0];
+    let mut best_dot = -1.0;
+    for &(ax, ay) in &AXES {
+        let d = (dx * ax + dy * ay).abs();
+        if d > best_dot {
+            best_dot = d;
+            best = (ax, ay);
+        }
+    }
+    best
+}
+
+/// Single-pass O(V + D) world-phase-locked dash generator directly into `FlatPolygons`.
+/// Keeps alternating dashes continuous across road/bridge/intersection seams even when adjacent
+/// OSM ways are digitized in opposite directions.
 pub(super) fn append_dash_rings(
     track: &PolyLine,
     dash_len: f64,
@@ -550,12 +750,13 @@ pub(super) fn append_dash_rings(
         return;
     }
 
-    let est = (total_len / (dash_len + gap_len).max(0.1)).ceil() as usize + 1;
+    let period = dash_len + gap_len;
+    let est = (total_len / period.max(0.1)).ceil() as usize + 2;
     out_polys.reserve_rects(est);
 
-    let mut in_dash = true;
-    let mut remaining = dash_len;
-    let mut cur_pts: Vec<Pt2D> = vec![pts[0]];
+    let (ax, ay) = nearest_corridor_axis(pts);
+    let mut s_cur = pts[0].x() * ax + pts[0].y() * ay;
+    let mut cur_pts: Vec<Pt2D> = Vec::with_capacity(8);
 
     for pair in pts.windows(2) {
         let (p0, p1) = (pair[0], pair[1]);
@@ -565,35 +766,150 @@ pub(super) fn append_dash_rings(
         if seg_len < 1e-6 {
             continue;
         }
-        let mut pos = 0.0;
-        while pos < seg_len - 1e-6 {
-            let step = remaining.min(seg_len - pos);
-            let next_pos = pos + step;
-            let frac = next_pos / seg_len;
-            let next_pt = Pt2D::new(p0.x() + dx * frac, p0.y() + dy * frac);
 
-            if in_dash {
-                cur_pts.push(next_pt);
+        let ds_proj = dx * ax + dy * ay;
+        let (s_start, s_end) = if ds_proj.abs() >= seg_len * 0.72 {
+            (p0.x() * ax + p0.y() * ay, p1.x() * ax + p1.y() * ay)
+        } else {
+            (s_cur, s_cur + seg_len)
+        };
+        let ds = s_end - s_start;
+        if ds.abs() < 1e-6 {
+            continue;
+        }
+        let inv_ds = 1.0 / ds;
+        let dir = ds.signum();
+
+        let mut s = s_start;
+        while (s_end - s) * dir > 1e-6 {
+            let mut p = s.rem_euclid(period);
+            if p >= period - 1e-6 {
+                p = 0.0;
             }
-            remaining -= step;
-            pos = next_pos;
+            let (now_dash, s_next) = if dir > 0.0 {
+                if p < dash_len - 1e-6 {
+                    (true, (s + (dash_len - p)).min(s_end))
+                } else {
+                    (false, (s + (period - p)).min(s_end))
+                }
+            } else if p > 1e-6 && p <= dash_len + 1e-6 {
+                (true, (s - p).max(s_end))
+            } else if p <= 1e-6 {
+                (false, (s - gap_len).max(s_end))
+            } else {
+                (false, (s - (p - dash_len)).max(s_end))
+            };
 
-            if remaining <= 1e-5 {
-                if in_dash {
+            if (s_next - s).abs() < 1e-7 {
+                break;
+            }
+
+            if now_dash {
+                if cur_pts.is_empty() {
+                    let f0 = ((s - s_start) * inv_ds).clamp(0.0, 1.0);
+                    cur_pts.push(Pt2D::new(p0.x() + dx * f0, p0.y() + dy * f0));
+                }
+                let f1 = ((s_next - s_start) * inv_ds).clamp(0.0, 1.0);
+                cur_pts.push(Pt2D::new(p0.x() + dx * f1, p0.y() + dy * f1));
+                if (s_end - s_next).abs() > 1e-6 {
                     append_fast_strip_ring(&cur_pts, width, gps, out_polys);
                     cur_pts.clear();
                 }
-                in_dash = !in_dash;
-                remaining = if in_dash { dash_len } else { gap_len };
-                if in_dash {
-                    cur_pts.push(next_pt);
-                }
+            } else if cur_pts.len() >= 2 {
+                append_fast_strip_ring(&cur_pts, width, gps, out_polys);
+                cur_pts.clear();
+            } else {
+                cur_pts.clear();
             }
+
+            s = s_next;
         }
+        s_cur = s_end;
     }
 
-    if in_dash && cur_pts.len() >= 2 {
+    if cur_pts.len() >= 2 {
         append_fast_strip_ring(&cur_pts, width, gps, out_polys);
+    }
+}
+
+/// Single-pass O(V + T) world-phase-locked cross-tick generator directly into `FlatPolygons`.
+/// Keeps perpendicular cartographic ticks uniformly spaced across seams and synchronized across
+/// parallel double/quad tracks without double-ticking at shared endpoints.
+fn append_phase_locked_ticks(
+    track: &PolyLine,
+    spacing: f64,
+    tick_len: f64,
+    tick_w: f64,
+    gps: &GpsProjector,
+    out_polys: &mut FlatPolygons,
+) {
+    let pts = track.points();
+    if pts.len() < 2 || spacing <= 0.0 {
+        return;
+    }
+    let total_len = track.length().inner_meters();
+    if total_len < tick_w * 1.2 {
+        return;
+    }
+
+    let est = (total_len / spacing).ceil().max(0.0) as usize + 1;
+    out_polys.reserve_rects(est);
+
+    let (ax, ay) = nearest_corridor_axis(pts);
+    let hl = tick_len * 0.5;
+    let hw = tick_w * 0.5;
+    let mut s_cur = pts[0].x() * ax + pts[0].y() * ay;
+
+    for pair in pts.windows(2) {
+        let (p0, p1) = (pair[0], pair[1]);
+        let dx = p1.x() - p0.x();
+        let dy = p1.y() - p0.y();
+        let seg_len = dx.hypot(dy);
+        if seg_len < 1e-6 {
+            continue;
+        }
+
+        let ds_proj = dx * ax + dy * ay;
+        let (s_start, s_end) = if ds_proj.abs() >= seg_len * 0.72 {
+            (p0.x() * ax + p0.y() * ay, p1.x() * ax + p1.y() * ay)
+        } else {
+            (s_cur, s_cur + seg_len)
+        };
+        let ds = s_end - s_start;
+        if ds.abs() < 1e-6 {
+            continue;
+        }
+
+        let inv_len = 1.0 / seg_len;
+        let ux = dx * inv_len;
+        let uy = dy * inv_len;
+        let tx = ux * hw;
+        let ty = uy * hw;
+        let nx = -uy * hl;
+        let ny = ux * hl;
+
+        // Half-open `[s_lo, s_hi)` on global `s` ensures a tick landing on a shared seam vertex is
+        // emitted once even when adjacent OSM ways are digitized in opposite directions.
+        let s_lo = s_start.min(s_end);
+        let s_hi = s_start.max(s_end);
+        let k_start = (s_lo / spacing).ceil() as i64;
+        let k_end = ((s_hi - 1e-5) / spacing).floor() as i64;
+        let inv_ds = 1.0 / ds;
+
+        for k in k_start..=k_end {
+            let s_tick = k as f64 * spacing;
+            let frac = ((s_tick - s_start) * inv_ds).clamp(0.0, 1.0);
+            let cx = p0.x() + dx * frac;
+            let cy = p0.y() + dy * frac;
+
+            let c0 = gps.project_xy(cx - tx - nx, cy - ty - ny);
+            let c1 = gps.project_xy(cx + tx - nx, cy + ty - ny);
+            let c2 = gps.project_xy(cx + tx + nx, cy + ty + ny);
+            let c3 = gps.project_xy(cx - tx + nx, cy - ty + ny);
+            out_polys.push_rect(c0, c1, c2, c3);
+        }
+
+        s_cur = s_end;
     }
 }
 
