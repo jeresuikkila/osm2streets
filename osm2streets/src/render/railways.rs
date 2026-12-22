@@ -7,6 +7,47 @@ use super::{serialize_features, Filter};
 use crate::railway::{RailwayElectrification, RailwayInfo, RailwayKind, RailwaySurface};
 use crate::{Intersection, IntersectionKind, LaneType, Road, StreetNetwork};
 
+/// Visual rendering style for railways and streetcars.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RailwayStyle {
+    /// Physical track appearance (ballast, sleepers, true-gauge rails, streetcar grooves, 3rd rail).
+    Realistic,
+    /// Classic map / topographic railway symbology (alternating checkered dashes or perpendicular
+    /// cross-ticks, sleek streetcar lines, crisp tunnel dashes).
+    Cartographic,
+    /// Clean modern vector / transit map style (high-contrast halo + mode-colored track line,
+    /// minimal clutter over city streets).
+    TransitMap,
+}
+
+impl RailwayStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Realistic => "realistic",
+            Self::Cartographic => "cartographic",
+            Self::TransitMap => "transit_map",
+        }
+    }
+}
+
+/// Pattern used when `RailwayRenderOptions::style` is `RailwayStyle::Cartographic`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CartographicPattern {
+    /// Classic Swiss/Google/Apple checkered alternating dashes inside a dark rail casing.
+    AlternatingDash,
+    /// Classic OpenRailwayMap / topographic spine line with perpendicular cross-ticks.
+    CrossTicks,
+}
+
+impl CartographicPattern {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AlternatingDash => "alternating_dash",
+            Self::CrossTicks => "cross_ticks",
+        }
+    }
+}
+
 /// Level of detail for railway geometry generation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RailwayLod {
@@ -33,6 +74,8 @@ impl RailwayLod {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RailwayRenderOptions {
+    pub style: RailwayStyle,
+    pub cartographic_pattern: CartographicPattern,
     pub lod: RailwayLod,
 
     /// Include streetcars / tramways (`railway=tram`).
@@ -92,10 +135,17 @@ impl Default for RailwayRenderOptions {
 }
 
 impl RailwayRenderOptions {
-    /// Returns tuned generator defaults for the requested level of detail.
+    /// Returns tuned generator defaults for the requested level of detail (`RailwayStyle::Realistic`).
     pub fn for_lod(lod: RailwayLod) -> Self {
-        match lod {
+        Self::for_style_and_lod(RailwayStyle::Realistic, lod)
+    }
+
+    /// Returns tuned generator defaults for a given visual style and level of detail.
+    pub fn for_style_and_lod(style: RailwayStyle, lod: RailwayLod) -> Self {
+        let mut opts = match lod {
             RailwayLod::Low => Self {
+                style,
+                cartographic_pattern: CartographicPattern::AlternatingDash,
                 lod,
                 include_trams: true,
                 include_light_rail: true,
@@ -118,6 +168,8 @@ impl RailwayRenderOptions {
                 sleeper_spacing_meters: 0.0,
             },
             RailwayLod::Medium => Self {
+                style,
+                cartographic_pattern: CartographicPattern::AlternatingDash,
                 lod,
                 include_trams: true,
                 include_light_rail: true,
@@ -140,6 +192,8 @@ impl RailwayRenderOptions {
                 sleeper_spacing_meters: 0.0,
             },
             RailwayLod::High => Self {
+                style,
+                cartographic_pattern: CartographicPattern::AlternatingDash,
                 lod,
                 include_trams: true,
                 include_light_rail: true,
@@ -161,7 +215,33 @@ impl RailwayRenderOptions {
                 simplify_tolerance_meters: 0.0,
                 sleeper_spacing_meters: 0.0,
             },
+        };
+        if style != RailwayStyle::Realistic {
+            opts.draw_track_bed = false;
+            opts.draw_sleepers = false;
+            opts.draw_tram_grooves = false;
+            opts.draw_electrification = false;
+            opts.draw_level_crossing_decks = false;
+            opts.draw_buffer_stops = false;
         }
+        opts
+    }
+
+    /// Convenience preset for classic cartographic railway styling (alternating dashes).
+    pub fn cartographic(lod: RailwayLod) -> Self {
+        Self::for_style_and_lod(RailwayStyle::Cartographic, lod)
+    }
+
+    /// Convenience preset for classic topographic cross-tick railway styling.
+    pub fn cartographic_ticks(lod: RailwayLod) -> Self {
+        let mut opts = Self::for_style_and_lod(RailwayStyle::Cartographic, lod);
+        opts.cartographic_pattern = CartographicPattern::CrossTicks;
+        opts
+    }
+
+    /// Convenience preset for clean modern vector transit map styling.
+    pub fn transit_map(lod: RailwayLod) -> Self {
+        Self::for_style_and_lod(RailwayStyle::TransitMap, lod)
     }
 
     pub fn allows_kind(&self, kind: RailwayKind) -> bool {
@@ -189,7 +269,7 @@ impl StreetNetwork {
         serialize_features(self.railway_features(filter, opts)?)
     }
 
-    /// Feature-list renderer for streetcars and other railways, supporting LODs and flags.
+    /// Feature-list renderer for streetcars and other railways, supporting styles, LODs, and flags.
     pub fn railway_features(
         &self,
         filter: &Filter,
@@ -197,6 +277,7 @@ impl StreetNetwork {
     ) -> Result<Vec<Feature>> {
         let mut features = Vec::new();
         let gps = &self.gps_bounds;
+        let is_map_style = opts.style != RailwayStyle::Realistic;
 
         let mut explicit_rail_roads: Vec<&Road> = Vec::new();
         let mut embedded_candidates: Vec<(&Road, RailwayKind)> = Vec::new();
@@ -212,7 +293,17 @@ impl StreetNetwork {
                 if opts.include_embedded_on_roads {
                     explicit_rail_roads.push(road);
                 }
-                render_railway_road(road, info, gps, opts, &mut features);
+                if is_map_style {
+                    super::railways_map_styles::render_map_style_road(
+                        road,
+                        info,
+                        gps,
+                        opts,
+                        &mut features,
+                    );
+                } else {
+                    render_railway_road(road, info, gps, opts, &mut features);
+                }
             } else if opts.include_embedded_on_roads {
                 if let Some(kind) = road.embedded_rails {
                     if opts.allows_kind(kind) {
@@ -229,12 +320,32 @@ impl StreetNetwork {
             if has_nearby_explicit_railway(road, &explicit_rail_roads) {
                 continue;
             }
-            render_embedded_rails_on_highway(road, kind, gps, opts, &mut features);
+            if is_map_style {
+                super::railways_map_styles::render_map_style_embedded_highway(
+                    road,
+                    kind,
+                    gps,
+                    opts,
+                    &mut features,
+                );
+            } else {
+                render_embedded_rails_on_highway(road, kind, gps, opts, &mut features);
+            }
         }
 
         if opts.draw_intersection_tracks || opts.draw_buffer_stops {
             for intersection in filter.intersections(self) {
-                render_railway_intersection(self, intersection, gps, opts, &mut features);
+                if is_map_style {
+                    super::railways_map_styles::render_map_style_intersection(
+                        self,
+                        intersection,
+                        gps,
+                        opts,
+                        &mut features,
+                    );
+                } else {
+                    render_railway_intersection(self, intersection, gps, opts, &mut features);
+                }
             }
         }
 
@@ -650,7 +761,7 @@ fn track_bed_width(info: &RailwayInfo, road: &Road, num_tracks: usize) -> f64 {
     }
 }
 
-fn compute_track_centers(center: &PolyLine, info: &RailwayInfo) -> Vec<PolyLine> {
+pub(super) fn compute_track_centers(center: &PolyLine, info: &RailwayInfo) -> Vec<PolyLine> {
     let n = info.tracks.max(1) as usize;
     if n == 1 {
         return vec![center.clone()];
@@ -673,7 +784,7 @@ fn compute_track_centers(center: &PolyLine, info: &RailwayInfo) -> Vec<PolyLine>
     tracks
 }
 
-fn maybe_simplify(pl: &PolyLine, tolerance: f64) -> PolyLine {
+pub(super) fn maybe_simplify(pl: &PolyLine, tolerance: f64) -> PolyLine {
     if tolerance <= 0.0 || pl.points().len() <= 2 {
         return pl.clone();
     }
@@ -681,7 +792,7 @@ fn maybe_simplify(pl: &PolyLine, tolerance: f64) -> PolyLine {
     PolyLine::new(simplified).unwrap_or_else(|_| pl.clone())
 }
 
-fn safe_shift(pl: &PolyLine, offset_meters: f64) -> Option<PolyLine> {
+pub(super) fn safe_shift(pl: &PolyLine, offset_meters: f64) -> Option<PolyLine> {
     if offset_meters.abs() < 1e-5 {
         return Some(pl.clone());
     }
@@ -711,7 +822,11 @@ fn safe_shift(pl: &PolyLine, offset_meters: f64) -> Option<PolyLine> {
 
 /// Fast zero-triangulation rectangular ribbon ring around a polyline, converted directly to GPS.
 /// Avoids `Polygon` earcut triangulation while producing clean mitered rail strips.
-fn polyline_ribbon_ring(pl: &PolyLine, width_meters: f64, gps: &GPSBounds) -> Option<Vec<Vec<f64>>> {
+pub(super) fn polyline_ribbon_ring(
+    pl: &PolyLine,
+    width_meters: f64,
+    gps: &GPSBounds,
+) -> Option<Vec<Vec<f64>>> {
     let half = Distance::meters(width_meters / 2.0);
     // Try exact shifted left/right edges first for clean mitered corners.
     if let (Ok(left), Ok(right)) = (pl.shift_left(half), pl.shift_right(half)) {
@@ -750,7 +865,7 @@ fn polyline_ribbon_ring(pl: &PolyLine, width_meters: f64, gps: &GPSBounds) -> Op
 /// Generates oriented rectangular sleeper rings directly in GPS coordinates in a single O(V + S)
 /// linear pass over polyline segments — avoiding both earcut triangulation and `PolyLine::step_along`'s
 /// O(V * S) repeated segment scans and trigonometry.
-fn append_sleeper_rings(
+pub(super) fn append_sleeper_rings(
     track: &PolyLine,
     spacing: f64,
     length: f64,
@@ -822,7 +937,7 @@ fn append_sleeper_rings(
     }
 }
 
-fn push_polygons(
+pub(super) fn push_polygons(
     out: &mut Vec<Feature>,
     polys: Vec<Vec<Vec<Vec<f64>>>>,
     kind: &'static str,
@@ -846,15 +961,19 @@ fn push_polygons(
 
 /// One railway road's end touching an intersection, with per-track endpoints ordered left-to-right
 /// as seen looking INTO the intersection.
-struct RailArm<'a> {
-    info: &'a RailwayInfo,
-    layer: isize,
+pub(super) struct RailArm<'a> {
+    pub(super) info: &'a RailwayInfo,
+    pub(super) layer: isize,
     /// `(endpoint, incoming_unit_dir)` for each parallel track, ordered L->R looking into `i`.
-    tracks: Vec<(Pt2D, (f64, f64))>,
+    pub(super) tracks: Vec<(Pt2D, (f64, f64))>,
 }
 
 impl<'a> RailArm<'a> {
-    fn from_road(road: &'a Road, info: &'a RailwayInfo, intersection_id: crate::IntersectionID) -> Option<Self> {
+    pub(super) fn from_road(
+        road: &'a Road,
+        info: &'a RailwayInfo,
+        intersection_id: crate::IntersectionID,
+    ) -> Option<Self> {
         let at_end = road.dst_i == intersection_id;
         let center_tracks = compute_track_centers(&road.center_line, info);
         let mut tracks = Vec::with_capacity(center_tracks.len());
@@ -1205,7 +1324,7 @@ fn surface_bed_type(surface: RailwaySurface) -> &'static str {
     }
 }
 
-fn stamp_intersection_props(
+pub(super) fn stamp_intersection_props(
     features: &mut [Feature],
     intersection_id: usize,
     info: &RailwayInfo,
@@ -1230,7 +1349,7 @@ fn stamp_intersection_props(
 }
 
 /// Determines which pairs of railway arms at an intersection should be connected by tracks.
-fn pair_railway_arms(arms: &[RailArm<'_>]) -> Vec<(usize, usize)> {
+pub(super) fn pair_railway_arms(arms: &[RailArm<'_>]) -> Vec<(usize, usize)> {
     if arms.len() == 2 {
         // Allow ±1 layer difference on 2-arm seams so ground tracks connecting onto bridges/viaducts
         // or tunnel portals stay continuous without a gap at the abutment.
@@ -1308,7 +1427,10 @@ fn pair_railway_arms(arms: &[RailArm<'_>]) -> Vec<(usize, usize)> {
 
 /// Pairs parallel tracks between two connected railway arms (handles single-track, equal multi-track,
 /// and transitions such as `tracks=4` meeting `tracks=1`).
-fn match_arm_tracks(a: &RailArm<'_>, b: &RailArm<'_>) -> Vec<((Pt2D, (f64, f64)), (Pt2D, (f64, f64)))> {
+pub(super) fn match_arm_tracks(
+    a: &RailArm<'_>,
+    b: &RailArm<'_>,
+) -> Vec<((Pt2D, (f64, f64)), (Pt2D, (f64, f64)))> {
     let na = a.tracks.len();
     let nb = b.tracks.len();
     if na == nb {
@@ -1357,7 +1479,7 @@ fn match_arm_tracks(a: &RailArm<'_>, b: &RailArm<'_>) -> Vec<((Pt2D, (f64, f64))
 /// Builds a smooth cubic Bezier polyline connecting `p0` (leaving with unit tangent `t0`) to `p1`
 /// (arriving with unit tangent `t1`), with LOD-adaptive subdivision and a 2-point fast path for
 /// straight tracks.
-fn build_connector_polyline(
+pub(super) fn build_connector_polyline(
     p0: Pt2D,
     t0: (f64, f64),
     p1: Pt2D,
@@ -1738,5 +1860,70 @@ mod tests {
         assert_eq!(parsed.lod, RailwayLod::Low);
         assert!(!parsed.draw_sleepers);
         assert!(parsed.batch_multi_polygons);
+    }
+
+    #[test]
+    fn test_cartographic_and_transit_map_styles() {
+        let mut rail_tags = Tags::empty();
+        rail_tags.insert("railway", "rail");
+        let rail_net = make_single_road_network(rail_tags, 40.0);
+
+        // Cartographic alternating dashes: casing + dashes (no sleepers/ballast)
+        let dash_feats = rail_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::cartographic(RailwayLod::Medium))
+            .unwrap();
+        let dash_types: Vec<_> = dash_feats
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(dash_types, vec!["rail map casing", "rail map dash"]);
+
+        // Cartographic cross-ticks: spine line + perpendicular ticks
+        let tick_feats = rail_net
+            .railway_features(
+                &Filter::All,
+                &RailwayRenderOptions::cartographic_ticks(RailwayLod::Medium),
+            )
+            .unwrap();
+        let tick_types: Vec<_> = tick_feats
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(tick_types, vec!["rail map line", "rail map tick"]);
+
+        // TransitMap: clean halo + line at Medium, + highlight at High
+        let transit_med = rail_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::transit_map(RailwayLod::Medium))
+            .unwrap();
+        let transit_med_types: Vec<_> = transit_med
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(transit_med_types, vec!["transit map halo", "transit map line"]);
+
+        let transit_high = rail_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::transit_map(RailwayLod::High))
+            .unwrap();
+        let transit_high_types: Vec<_> = transit_high
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(
+            transit_high_types,
+            vec!["transit map halo", "transit map line", "transit map highlight"]
+        );
+
+        // Streetcar in Cartographic style uses sleek tram casing + tram line
+        let mut tram_tags = Tags::empty();
+        tram_tags.insert("railway", "tram");
+        let tram_net = make_single_road_network(tram_tags, 30.0);
+        let tram_feats = tram_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::cartographic(RailwayLod::High))
+            .unwrap();
+        let tram_types: Vec<_> = tram_feats
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(tram_types, vec!["tram map casing", "tram map line"]);
     }
 }

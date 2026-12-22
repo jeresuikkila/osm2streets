@@ -101,18 +101,35 @@ fn main() -> Result<()> {
             streets.to_intersection_markings_geojson(&Filter::All)?,
         )?;
 
-        let configs = [
-            ("low", RailwayLod::Low, true),
-            ("medium", RailwayLod::Medium, true),
-            ("high", RailwayLod::High, true),
-            ("high-unbatched", RailwayLod::High, false),
+        let configs: Vec<(&str, RailwayRenderOptions, bool)> = vec![
+            ("low", RailwayRenderOptions::for_lod(RailwayLod::Low), true),
+            ("medium", RailwayRenderOptions::for_lod(RailwayLod::Medium), true),
+            ("high", RailwayRenderOptions::for_lod(RailwayLod::High), true),
+            (
+                "cartographic_dash",
+                RailwayRenderOptions::cartographic(RailwayLod::Medium),
+                true,
+            ),
+            (
+                "cartographic_ticks",
+                RailwayRenderOptions::cartographic_ticks(RailwayLod::Medium),
+                true,
+            ),
+            (
+                "transit_map",
+                RailwayRenderOptions::transit_map(RailwayLod::High),
+                true,
+            ),
+            ("high-unbatched", {
+                let mut o = RailwayRenderOptions::for_lod(RailwayLod::High);
+                o.batch_multi_polygons = false;
+                o
+            }, false),
         ];
 
-        for (label, lod, batch) in configs {
-            let mut opts = RailwayRenderOptions::for_lod(lod);
+        for (label, mut opts, save_geojson) in configs {
             opts.include_tunnels = include_tunnels;
             opts.include_embedded_on_roads = include_embedded;
-            opts.batch_multi_polygons = batch;
 
             // Warmup + measure feature generation
             let t0 = Instant::now();
@@ -138,7 +155,7 @@ fn main() -> Result<()> {
                 "| {area} | {rail_roads} | {label} | {feat_count} | {polys} | {verts} | {kb:.1} | {feat_ms:.3} | {total_ms:.3} |"
             );
 
-            if batch {
+            if save_geojson {
                 std::fs::write(area_out.join(format!("railways_{label}.geojson")), gj)?;
             }
         }
