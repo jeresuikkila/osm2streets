@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use anyhow::Result;
 use geojson::Feature;
 use geom::{Distance, GPSBounds, PolyLine, Pt2D};
@@ -595,7 +597,7 @@ impl StreetNetwork {
             }
         }
 
-        for (road, plat) in platform_roads {
+        for &(road, plat) in &platform_roads {
             super::railways_3d::render_railway_platform(road, plat, gps, opts, &mut features);
         }
 
@@ -620,18 +622,66 @@ impl StreetNetwork {
 
         if opts.draw_intersection_tracks || opts.draw_buffer_stops || opts.draw_platforms_and_stops
         {
-            for intersection in filter.intersections(self) {
-                if is_map_style {
-                    super::railways_map_styles::render_map_style_intersection(
-                        self,
-                        intersection,
-                        &explicit_rails,
-                        gps,
-                        opts,
-                        &mut features,
-                    );
-                } else {
-                    render_railway_intersection(self, intersection, gps, opts, &mut features);
+            match filter {
+                Filter::All => {
+                    // Only visit intersections actually touched by an active railway or platform
+                    // road — O(R_rail) instead of scanning every non-rail city intersection.
+                    let mut inter_ids: Vec<crate::IntersectionID> =
+                        Vec::with_capacity((explicit_rails.len() + platform_roads.len()) * 2);
+                    for entry in &explicit_rails {
+                        inter_ids.push(entry.road.src_i);
+                        inter_ids.push(entry.road.dst_i);
+                    }
+                    for &(road, _) in &platform_roads {
+                        inter_ids.push(road.src_i);
+                        inter_ids.push(road.dst_i);
+                    }
+                    inter_ids.sort_unstable();
+                    inter_ids.dedup();
+                    for inter_id in inter_ids {
+                        if let Some(intersection) = self.intersections.get(&inter_id) {
+                            if is_map_style {
+                                super::railways_map_styles::render_map_style_intersection(
+                                    self,
+                                    intersection,
+                                    &explicit_rails,
+                                    gps,
+                                    opts,
+                                    &mut features,
+                                );
+                            } else {
+                                render_railway_intersection(
+                                    self,
+                                    intersection,
+                                    gps,
+                                    opts,
+                                    &mut features,
+                                );
+                            }
+                        }
+                    }
+                }
+                Filter::Filtered(_, _) => {
+                    for intersection in filter.intersections(self) {
+                        if is_map_style {
+                            super::railways_map_styles::render_map_style_intersection(
+                                self,
+                                intersection,
+                                &explicit_rails,
+                                gps,
+                                opts,
+                                &mut features,
+                            );
+                        } else {
+                            render_railway_intersection(
+                                self,
+                                intersection,
+                                gps,
+                                opts,
+                                &mut features,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1589,12 +1639,15 @@ pub(super) fn compute_track_centers(center: &PolyLine, info: &RailwayInfo) -> Ve
     tracks
 }
 
-pub(super) fn maybe_simplify(pl: &PolyLine, tolerance: f64) -> PolyLine {
+pub(super) fn maybe_simplify<'a>(pl: &'a PolyLine, tolerance: f64) -> Cow<'a, PolyLine> {
     if tolerance <= 0.0 || pl.points().len() <= 2 {
-        return pl.clone();
+        return Cow::Borrowed(pl);
     }
     let simplified = Pt2D::simplify_rdp(pl.points().clone(), tolerance);
-    PolyLine::new(simplified).unwrap_or_else(|_| pl.clone())
+    match PolyLine::new(simplified) {
+        Ok(new_pl) => Cow::Owned(new_pl),
+        Err(_) => Cow::Borrowed(pl),
+    }
 }
 
 /// Precomputed polyline centerline with deduplicated vertices and clamped miter normals.
@@ -1926,19 +1979,26 @@ fn map_edge_stub_length(intersection: &Intersection, pt: Pt2D, ux: f64, uy: f64)
 /// Collinearly extends a railway road's centerline through single-road `IntersectionKind::MapEdge`
 /// boundary caps so track bed, sleepers, rails, grooves, and catenary run seamlessly to the map
 /// edge with zero extra intersection features.
-pub(super) fn extend_center_for_map_edges(
+pub(super) fn extend_center_for_map_edges<'a>(
     streets: &StreetNetwork,
     road: &Road,
-    center: PolyLine,
-) -> PolyLine {
-    let mut pts = center.points().clone();
-    if pts.len() < 2 {
+    center: Cow<'a, PolyLine>,
+) -> Cow<'a, PolyLine> {
+    if center.points().len() < 2 {
         return center;
     }
+    let src_i = &streets.intersections[&road.src_i];
+    let dst_i = &streets.intersections[&road.dst_i];
+    let src_edge = src_i.kind == IntersectionKind::MapEdge && src_i.roads.len() == 1;
+    let dst_edge = dst_i.kind == IntersectionKind::MapEdge && dst_i.roads.len() == 1;
+    if !src_edge && !dst_edge {
+        return center;
+    }
+
+    let mut pts = center.points().clone();
     let mut changed = false;
 
-    let src_i = &streets.intersections[&road.src_i];
-    if src_i.kind == IntersectionKind::MapEdge && src_i.roads.len() == 1 {
+    if src_edge {
         let dx = pts[0].x() - pts[1].x();
         let dy = pts[0].y() - pts[1].y();
         let len = dx.hypot(dy);
@@ -1952,8 +2012,7 @@ pub(super) fn extend_center_for_map_edges(
         }
     }
 
-    let dst_i = &streets.intersections[&road.dst_i];
-    if dst_i.kind == IntersectionKind::MapEdge && dst_i.roads.len() == 1 {
+    if dst_edge {
         let last = pts.len() - 1;
         let dx = pts[last].x() - pts[last - 1].x();
         let dy = pts[last].y() - pts[last - 1].y();
@@ -1971,7 +2030,10 @@ pub(super) fn extend_center_for_map_edges(
     if !changed {
         return center;
     }
-    PolyLine::new(pts).unwrap_or(center)
+    match PolyLine::new(pts) {
+        Ok(new_pl) => Cow::Owned(new_pl),
+        Err(_) => center,
+    }
 }
 
 fn push_intersection_polygon_ring(
@@ -3929,5 +3991,105 @@ mod tests {
         assert!(!transit_cross
             .iter()
             .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail map crossing")));
+    }
+
+    #[test]
+    fn test_transit_map_solid_bands_and_filtered_intersection_equivalence() {
+        // Streetcar / light rail / subway in TransitMap High LOD stay bold solid bands (no white
+        // hollow center stripe), whereas heavy rail keeps dashed inner highlights.
+        for kind in ["tram", "light_rail", "subway"] {
+            let mut tags = Tags::empty();
+            tags.insert("railway", kind);
+            let net = make_single_road_network(tags, 30.0);
+            let feats = net
+                .railway_features(
+                    &Filter::All,
+                    &RailwayRenderOptions::transit_map(RailwayLod::High),
+                )
+                .unwrap();
+            let types: Vec<_> = feats
+                .iter()
+                .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+                .collect();
+            assert!(types.contains(&"transit map halo"));
+            assert!(types.contains(&"transit map line"));
+            assert!(
+                !types.contains(&"transit map highlight"),
+                "TransitMap High LOD for {kind} should stay a solid saturated band without a hollow center stripe"
+            );
+        }
+
+        // O(R_rail) intersection scan for Filter::All must produce byte-identical GeoJSON to
+        // Filter::Filtered containing every road and intersection in a mixed road + rail network.
+        let mut net = StreetNetwork::blank();
+        net.gps_bounds = GPSBounds::from(vec![
+            geom::LonLat::new(-122.34, 47.60),
+            geom::LonLat::new(-122.32, 47.62),
+        ]);
+        let mut rtags = Tags::empty();
+        rtags.insert("railway", "rail");
+        let i0 = net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(0.0, 10.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let i1 = net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(30.0, 10.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let r0 = net.next_road_id();
+        net.insert_road(Road::new(
+            r0,
+            Vec::new(),
+            i0,
+            i1,
+            PolyLine::must_new(vec![Pt2D::new(0.0, 10.0), Pt2D::new(30.0, 10.0)]),
+            rtags,
+            &MapConfig::default(),
+        ));
+        // Add unrelated non-rail streets
+        let mut htags = Tags::empty();
+        htags.insert("highway", "residential");
+        for k in 0..5 {
+            let y = 30.0 + k as f64 * 10.0;
+            let a = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(0.0, y),
+                IntersectionKind::Terminus,
+                IntersectionControl::Uncontrolled,
+            );
+            let b = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(30.0, y),
+                IntersectionKind::Terminus,
+                IntersectionControl::Uncontrolled,
+            );
+            let rid = net.next_road_id();
+            net.insert_road(Road::new(
+                rid,
+                Vec::new(),
+                a,
+                b,
+                PolyLine::must_new(vec![Pt2D::new(0.0, y), Pt2D::new(30.0, y)]),
+                htags.clone(),
+                &MapConfig::default(),
+            ));
+        }
+
+        let all_roads = net.roads.keys().copied().collect();
+        let all_inters = net.intersections.keys().copied().collect();
+        let explicit_all = Filter::Filtered(all_roads, all_inters);
+        for opts in [
+            RailwayRenderOptions::world_3d(),
+            RailwayRenderOptions::cartographic(RailwayLod::Medium),
+            RailwayRenderOptions::transit_map(RailwayLod::High),
+        ] {
+            let gj_fast = net.to_railways_geojson(&Filter::All, &opts).unwrap();
+            let gj_full = net.to_railways_geojson(&explicit_all, &opts).unwrap();
+            assert_eq!(gj_fast, gj_full);
+        }
     }
 }

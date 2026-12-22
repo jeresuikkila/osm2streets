@@ -844,17 +844,17 @@ fn emit_transit_map_track(
 ) {
     let kind_scale = match kind {
         RailwayKind::Rail | RailwayKind::Preserved => 1.0,
-        RailwayKind::Subway => 0.95,
-        RailwayKind::LightRail => 0.88,
-        RailwayKind::Tram => 0.70,
-        RailwayKind::NarrowGauge | RailwayKind::Monorail | RailwayKind::Funicular => 0.78,
-        RailwayKind::Miniature => 0.50,
+        RailwayKind::Subway => 1.0,
+        RailwayKind::LightRail => 0.94,
+        RailwayKind::Tram => 0.86,
+        RailwayKind::NarrowGauge | RailwayKind::Monorail | RailwayKind::Funicular => 0.84,
+        RailwayKind::Miniature => 0.58,
     };
 
     let (halo_w, line_w) = match opts.lod {
-        RailwayLod::Low => (1.55 * kind_scale, 0.92 * kind_scale),
-        RailwayLod::Medium => (1.30 * kind_scale, 0.76 * kind_scale),
-        RailwayLod::High | RailwayLod::CloseUp3D => (1.15 * kind_scale, 0.66 * kind_scale),
+        RailwayLod::Low => (1.85 * kind_scale, 1.12 * kind_scale),
+        RailwayLod::Medium => (1.60 * kind_scale, 0.94 * kind_scale),
+        RailwayLod::High | RailwayLod::CloseUp3D => (1.42 * kind_scale, 0.84 * kind_scale),
     };
 
     if is_tunnel {
@@ -867,13 +867,13 @@ fn emit_transit_map_track(
     };
     spine.append_centered_ring(halo_w, gps, b.transit_halos);
     spine.append_centered_ring(line_w, gps, b.transit_lines);
-    if matches!(opts.lod, RailwayLod::High | RailwayLod::CloseUp3D) {
-        let hi_w = (line_w * 0.28).max(0.12);
-        if kind == RailwayKind::Rail || kind == RailwayKind::Preserved {
-            append_dash_rings(track, 2.8, 2.8, hi_w, gps, b.transit_highlights);
-        } else {
-            spine.append_centered_ring(hi_w, gps, b.transit_highlights);
-        }
+    // Reserve subtle inner dashes for mainline heavy/preserved rail at High/CloseUp3D so rapid
+    // transit, light rail, and streetcars stay bold, saturated, solid bands (like modern transit maps).
+    if matches!(opts.lod, RailwayLod::High | RailwayLod::CloseUp3D)
+        && matches!(kind, RailwayKind::Rail | RailwayKind::Preserved)
+    {
+        let hi_w = (line_w * 0.28).max(0.14);
+        append_dash_rings(track, 2.8, 2.8, hi_w, gps, b.transit_highlights);
     }
 }
 
