@@ -45,6 +45,7 @@
     draw_bridge_parapets: boolean;
     draw_crossing_posts: boolean;
     draw_platforms_and_stops: boolean;
+    unify_parallel_corridors: boolean;
     batch_multi_polygons: boolean;
     simplify_tolerance_meters: number;
     sleeper_spacing_meters: number;
@@ -88,6 +89,7 @@
       draw_bridge_parapets: isRealistic && is3D,
       draw_crossing_posts: isRealistic && is3D,
       draw_platforms_and_stops: true,
+      unify_parallel_corridors: true,
       batch_multi_polygons: true,
       simplify_tolerance_meters:
         lod === "Low" ? 0.35 : lod === "Medium" ? 0.15 : 0.0,
@@ -461,6 +463,10 @@
     <label>
       <input type="checkbox" bind:checked={options.draw_bridge_parapets} />
       Viaduct bridge parapets
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={options.unify_parallel_corridors} />
+      Unify parallel viaducts &amp; catenary
     </label>
     <label>
       <input type="checkbox" bind:checked={options.draw_intersection_tracks} />

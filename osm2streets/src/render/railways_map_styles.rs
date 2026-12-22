@@ -1,20 +1,23 @@
 use geom::{PolyLine, Pt2D};
 
 use super::railways::{
-    append_oriented_rect, build_connector_polyline, compute_track_centers,
+    append_oriented_rect, build_connector_polyline, compute_track_centers, detect_parallel_sides,
     extend_center_for_map_edges, match_arm_tracks, maybe_simplify, pair_railway_arms,
-    stamp_intersection_props, CartographicPattern, GpsProjector, RailArm, RailwayLod,
-    RailwayRenderOptions, RailwayStyle, RibbonSpine,
+    stamp_intersection_props, track_bed_width, CartographicPattern, ExplicitRailEntry,
+    GpsProjector, ParallelSides, RailArm, RailwayLod, RailwayRenderOptions, RailwayStyle,
+    RibbonSpine,
 };
 use super::railways_geojson::{push_flat_polygons, FlatPolygons, RailFeature};
 use crate::railway::{RailwayInfo, RailwayKind};
 use crate::{Intersection, IntersectionKind, LaneType, Road, StreetNetwork};
 
 /// Renders a railway road in `Cartographic` or `TransitMap` map style.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_map_style_road(
     streets: &StreetNetwork,
     road: &Road,
     info: &RailwayInfo,
+    explicit_rails: &[ExplicitRailEntry<'_>],
     gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<RailFeature>,
@@ -46,12 +49,19 @@ pub(super) fn render_map_style_road(
     let mut transit_highlights = FlatPolygons::new();
 
     if opts.draw_rails && info.is_bridge && !info.embedded && !info.is_tunnel {
+        let half_bed = track_bed_width(info, road, track_centers.len()) * 0.5;
+        let bridge_sides = if opts.unify_parallel_corridors {
+            detect_parallel_sides(&center, &[road.id], road.layer, half_bed, true, explicit_rails)
+        } else {
+            ParallelSides::default()
+        };
         append_map_bridge_casings(
             streets,
             road,
             &center,
             info,
             track_centers.len(),
+            bridge_sides,
             gps,
             opts,
             &mut bridge_decks,
@@ -216,6 +226,7 @@ pub(super) fn render_map_style_embedded_highway(
 pub(super) fn render_map_style_intersection(
     streets: &StreetNetwork,
     intersection: &Intersection,
+    explicit_rails: &[ExplicitRailEntry<'_>],
     gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<RailFeature>,
@@ -304,7 +315,9 @@ pub(super) fn render_map_style_intersection(
         let a = &arms[ia];
         let b = &arms[ib];
         let info = a.info;
-        for ((pa, da), (pb, db)) in match_arm_tracks(a, b) {
+        let matched = match_arm_tracks(a, b);
+        let n_matched = matched.len();
+        for (track_idx, ((pa, da), (pb, db))) in matched.into_iter().enumerate() {
             let d = pa.dist_to(pb).inner_meters();
             if d < 0.05 || d > 80.0 {
                 continue;
@@ -314,11 +327,30 @@ pub(super) fn render_map_style_intersection(
                 continue;
             };
             if all_bridge && arms.len() == 2 && opts.draw_rails {
-                if let Some(spine) = RibbonSpine::from_polyline(&curve) {
-                    let half_w = map_bridge_half_width(info, 1, opts);
-                    let line_w = map_bridge_casing_width(opts.lod);
-                    for side in [-1.0, 1.0] {
-                        spine.append_offset_ring(side * half_w, line_w, gps, &mut bridge_casings);
+                let is_outer_neg = track_idx == 0;
+                let is_outer_pos = track_idx + 1 == n_matched;
+                if is_outer_neg || is_outer_pos {
+                    if let Some(spine) = RibbonSpine::from_polyline(&curve) {
+                        let half_w = map_bridge_half_width(info, 1, opts);
+                        let line_w = map_bridge_casing_width(opts.lod);
+                        let seam_sides = if opts.unify_parallel_corridors {
+                            detect_parallel_sides(
+                                &curve,
+                                &[a.road_id, b.road_id],
+                                primary_layer,
+                                info.kind.default_bed_width_meters() * 0.5,
+                                true,
+                                explicit_rails,
+                            )
+                        } else {
+                            ParallelSides::default()
+                        };
+                        if is_outer_neg && !seam_sides.neg {
+                            spine.append_offset_ring(-half_w, line_w, gps, &mut bridge_casings);
+                        }
+                        if is_outer_pos && !seam_sides.pos {
+                            spine.append_offset_ring(half_w, line_w, gps, &mut bridge_casings);
+                        }
                     }
                 }
             }
@@ -406,7 +438,10 @@ fn map_bridge_casing_width(lod: RailwayLod) -> f64 {
 }
 
 /// Emits classic cartographic bridge deck masks, flanking bridge parapet casing lines, and
-/// 45-degree flared abutment wing-walls at true bridge-to-ground transitions.
+/// 45-degree flared abutment wing-walls at true bridge-to-ground transitions. When `bridge_sides`
+/// reports an adjacent parallel bridge span on the left (`neg`) or right (`pos`), the interior
+/// parapet casing and wing-wall are suppressed and the bridge deck mask extends seamlessly across
+/// the shared gap.
 #[allow(clippy::too_many_arguments)]
 fn append_map_bridge_casings(
     streets: &StreetNetwork,
@@ -414,6 +449,7 @@ fn append_map_bridge_casings(
     center: &PolyLine,
     info: &RailwayInfo,
     num_tracks: usize,
+    bridge_sides: ParallelSides,
     gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     bridge_decks: &mut FlatPolygons,
@@ -425,23 +461,51 @@ fn append_map_bridge_casings(
     let half_w = map_bridge_half_width(info, num_tracks, opts);
     let line_w = map_bridge_casing_width(opts.lod);
 
-    spine.append_centered_ring(half_w * 2.0, gps, bridge_decks);
-    for side in [-1.0, 1.0] {
-        spine.append_offset_ring(side * half_w, line_w, gps, bridge_casings);
+    if bridge_sides.neg || bridge_sides.pos {
+        let left_ext = if bridge_sides.neg {
+            (bridge_sides.neg_dist * 0.5 + 0.15).clamp(half_w, half_w + 2.5)
+        } else {
+            half_w
+        };
+        let right_ext = if bridge_sides.pos {
+            (bridge_sides.pos_dist * 0.5 + 0.15).clamp(half_w, half_w + 2.5)
+        } else {
+            half_w
+        };
+        spine.append_offset_ring(
+            (right_ext - left_ext) * 0.5,
+            left_ext + right_ext,
+            gps,
+            bridge_decks,
+        );
+    } else {
+        spine.append_centered_ring(half_w * 2.0, gps, bridge_decks);
     }
 
-    // Add 45-degree flared abutment wing-walls only at genuine bridge-to-ground transitions
-    // (never at MapEdge boundaries or mid-viaduct bridge-to-bridge seams).
+    if !bridge_sides.neg {
+        spine.append_offset_ring(-half_w, line_w, gps, bridge_casings);
+    }
+    if !bridge_sides.pos {
+        spine.append_offset_ring(half_w, line_w, gps, bridge_casings);
+    }
+    if bridge_sides.neg && bridge_sides.pos {
+        return;
+    }
+
+    // Add 45-degree flared abutment wing-walls only on exterior sides at genuine bridge-to-ground
+    // transitions (never at MapEdge boundaries or mid-viaduct bridge-to-bridge seams).
     let wing_len = match opts.lod {
         RailwayLod::Low => 1.35,
         RailwayLod::Medium => 1.15,
         RailwayLod::High | RailwayLod::CloseUp3D => 1.00,
     };
+    // Note: `first_line().reversed()` flips the local tangent relative to `center`, so its local
+    // normal `(-uy, ux)` is negated relative to `bridge_sides` (`at_src = true`).
     let ends = [
-        (road.src_i, center.first_line().reversed()),
-        (road.dst_i, center.last_line()),
+        (road.src_i, center.first_line().reversed(), true),
+        (road.dst_i, center.last_line(), false),
     ];
-    for (inter_id, outward_line) in ends {
+    for (inter_id, outward_line, at_src) in ends {
         let inter = &streets.intersections[&inter_id];
         if inter.kind == IntersectionKind::MapEdge {
             continue;
@@ -469,7 +533,11 @@ fn append_map_bridge_casings(
         let end_pt = outward_line.pt2();
 
         const S45: f64 = std::f64::consts::FRAC_1_SQRT_2;
-        for side in [-1.0, 1.0] {
+        for side in [-1.0_f64, 1.0_f64] {
+            let center_side = if at_src { -side } else { side };
+            if (center_side < 0.0 && bridge_sides.neg) || (center_side > 0.0 && bridge_sides.pos) {
+                continue;
+            }
             let corner = Pt2D::new(
                 end_pt.x() + nx * (side * half_w),
                 end_pt.y() + ny * (side * half_w),

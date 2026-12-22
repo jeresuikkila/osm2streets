@@ -1,8 +1,8 @@
 use geom::{PolyLine, Pt2D};
 
 use super::railways::{
-    append_oriented_rect, maybe_simplify, polyline_ribbon_flat, GpsProjector, RailArm, RailwayLod,
-    RailwayRenderOptions, RailwayStyle, RibbonSpine,
+    append_oriented_rect, maybe_simplify, polyline_ribbon_flat, GpsProjector, ParallelSides,
+    RailArm, RailwayLod, RailwayRenderOptions, RailwayStyle, RibbonSpine,
 };
 use super::railways_geojson::{push_flat_polygons, FlatPolygons, RailFeature};
 use crate::railway::{
@@ -232,20 +232,29 @@ pub(super) fn append_grass_borders(
 }
 
 /// Appends raised concrete safety parapets (plus rhythmic architectural pilasters at `CloseUp3D`)
-/// along both outer edges of elevated railway bridges/viaducts.
+/// along exterior edges of elevated railway bridges/viaducts, suppressing interior walls where
+/// `bridge_sides` indicates an adjacent same-layer parallel bridge span.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn append_bridge_parapets(
     center: &PolyLine,
     center_spine: &RibbonSpine,
     bed_width: f64,
+    bridge_sides: ParallelSides,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<RailFeature>,
 ) {
+    if bridge_sides.neg && bridge_sides.pos {
+        return;
+    }
     let parapet_w = 0.30;
     let parapet_off = bed_width / 2.0 + parapet_w * 0.45;
     let mut parapet_polys = FlatPolygons::new();
-    for side in [-1.0, 1.0] {
-        center_spine.append_offset_ring(side * parapet_off, parapet_w, proj, &mut parapet_polys);
+    if !bridge_sides.neg {
+        center_spine.append_offset_ring(-parapet_off, parapet_w, proj, &mut parapet_polys);
+    }
+    if !bridge_sides.pos {
+        center_spine.append_offset_ring(parapet_off, parapet_w, proj, &mut parapet_polys);
     }
     push_flat_polygons(
         out,
@@ -290,11 +299,12 @@ pub(super) fn append_bridge_parapets(
                 let along = next_d - dist_so_far;
                 let cx = p0.x() + ux * along;
                 let cy = p0.y() + uy * along;
-                for side in [-1.0, 1.0] {
-                    let pt = Pt2D::new(
-                        cx + nx * (side * pilaster_off),
-                        cy + ny * (side * pilaster_off),
-                    );
+                if !bridge_sides.neg {
+                    let pt = Pt2D::new(cx - nx * pilaster_off, cy - ny * pilaster_off);
+                    append_oriented_rect(pt, ux, uy, 0.46, 0.44, proj, &mut pilaster_polys);
+                }
+                if !bridge_sides.pos {
+                    let pt = Pt2D::new(cx + nx * pilaster_off, cy + ny * pilaster_off);
                     append_oriented_rect(pt, ux, uy, 0.46, 0.44, proj, &mut pilaster_polys);
                 }
                 next_d += pilaster_spacing;
@@ -315,12 +325,16 @@ pub(super) fn append_bridge_parapets(
 
 /// Appends overhead catenary contact wires (5.45 m elevation) and, on non-embedded corridors,
 /// an upper messenger wire (6.08 m), concrete mast footings, steel H-beam masts (6.4 m), and
-/// two-level cantilever brackets (5.55 m registration arm + 6.10 m upper stay).
+/// two-level cantilever brackets (5.55 m registration arm + 6.10 m upper stay) — automatically
+/// placing masts on exterior corridor edges or upgrading standalone multi-track ways (`tracks>=2`)
+/// to 2-mast portal gantries.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn append_catenary_features(
     center: &PolyLine,
     track_spines: &[Option<RibbonSpine>],
     bed_width: f64,
     info: &RailwayInfo,
+    corridor_sides: ParallelSides,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<RailFeature>,
@@ -349,6 +363,12 @@ pub(super) fn append_catenary_features(
         opts.batch_multi_polygons,
     );
 
+    // Interior tracks sandwiched on both sides by parallel tracks/platforms rely on exterior
+    // cross-span supports rather than planting steel H-beams inside the narrow inter-track cess.
+    if corridor_sides.neg && corridor_sides.pos {
+        return;
+    }
+
     let total_len = center.length().inner_meters();
     if total_len < 6.0 {
         return;
@@ -359,13 +379,25 @@ pub(super) fn append_catenary_features(
     let max_dist = (total_len - 3.0).max(first_mast + 0.1);
 
     let mast_offset = bed_width / 2.0 + 0.36;
+    let is_portal = track_spines.len() >= 2 && !corridor_sides.neg && !corridor_sides.pos;
+    // Place single-sided cantilever mast on the exterior (unoccupied) side.
+    let mast_side: f64 = if corridor_sides.pos { -1.0 } else { 1.0 };
+
     let far_reach = if track_spines.len() > 1 {
         bed_width / 2.0 - 0.35
     } else {
         0.30
     };
-    let arm_len = mast_offset + far_reach + 0.12;
-    let arm_center_offset = (mast_offset - far_reach) * 0.5;
+    let arm_len = if is_portal {
+        mast_offset * 2.0 + 0.24
+    } else {
+        mast_offset + far_reach + 0.12
+    };
+    let arm_center_offset = if is_portal {
+        0.0
+    } else {
+        mast_side * (mast_offset - far_reach) * 0.5
+    };
 
     let mut base_polys = FlatPolygons::new();
     let mut mast_polys = FlatPolygons::new();
@@ -396,9 +428,23 @@ pub(super) fn append_catenary_features(
                 let cx = p0.x() + ux * along;
                 let cy = p0.y() + uy * along;
 
-                let mast_pt = Pt2D::new(cx + nx * mast_offset, cy + ny * mast_offset);
-                append_oriented_rect(mast_pt, ux, uy, 0.48, 0.48, proj, &mut base_polys);
-                append_oriented_rect(mast_pt, ux, uy, 0.26, 0.26, proj, &mut mast_polys);
+                if is_portal {
+                    for side in [-1.0, 1.0] {
+                        let mast_pt = Pt2D::new(
+                            cx + nx * (side * mast_offset),
+                            cy + ny * (side * mast_offset),
+                        );
+                        append_oriented_rect(mast_pt, ux, uy, 0.48, 0.48, proj, &mut base_polys);
+                        append_oriented_rect(mast_pt, ux, uy, 0.26, 0.26, proj, &mut mast_polys);
+                    }
+                } else {
+                    let mast_pt = Pt2D::new(
+                        cx + nx * (mast_side * mast_offset),
+                        cy + ny * (mast_side * mast_offset),
+                    );
+                    append_oriented_rect(mast_pt, ux, uy, 0.48, 0.48, proj, &mut base_polys);
+                    append_oriented_rect(mast_pt, ux, uy, 0.26, 0.26, proj, &mut mast_polys);
+                }
 
                 let arm_pt = Pt2D::new(cx + nx * arm_center_offset, cy + ny * arm_center_offset);
                 append_oriented_rect(arm_pt, ux, uy, arm_len, 0.13, proj, &mut arm_polys);
