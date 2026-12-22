@@ -756,7 +756,8 @@ pub(super) fn append_switch_details(
         if let Some((frog_pt, ux, uy)) = estimate_frog_nose(c0, c1, half_gauge) {
             append_tapered_frog(frog_pt, ux, uy, proj, frog_polys);
         }
-        if let Some((blade_pt, ux, uy, box_side)) = estimate_switch_point_machine(c0, c1) {
+        if let Some((blade_pt, ux, uy, box_side, _toe_sign)) = estimate_switch_point_machine(c0, c1)
+        {
             let nx = -uy;
             let ny = ux;
             let box_off = half_gauge + 0.92;
@@ -775,6 +776,72 @@ pub(super) fn append_switch_details(
             append_oriented_rect(rod_pt, ux, uy, rod_len, 0.11, proj, switch_rod_polys);
         }
     }
+}
+
+/// Appends a 5-part 3D trackside color-light railway signal assembly (concrete plinth, steel mast,
+/// matte-black hooded vertical signal head, glowing green lower aspect, and unlit dark-ruby upper
+/// aspect) guarding the approach side of a turnout at `CloseUp3D`.
+pub(super) fn append_switch_signal(
+    curves: &[PolyLine],
+    half_gauge: f64,
+    proj: &GpsProjector,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<RailFeature>,
+) {
+    if curves.len() < 2 {
+        return;
+    }
+    let Some((blade_pt, ux, uy, box_side, toe_sign)) =
+        estimate_switch_point_machine(&curves[0], &curves[1])
+    else {
+        return;
+    };
+
+    // Approach direction facing oncoming trains entering the switch toe.
+    let front_x = toe_sign * ux;
+    let front_y = toe_sign * uy;
+    let nx = -uy;
+    let ny = ux;
+
+    // Position the signal 1.55 m upstream of the point machine on the same safe exterior side
+    // so it stays well clear of both the rails and the actuator housing.
+    let sig_off = half_gauge + 1.05;
+    let sig_pt = Pt2D::new(
+        blade_pt.x() + front_x * 1.55 + nx * (box_side * sig_off),
+        blade_pt.y() + front_y * 1.55 + ny * (box_side * sig_off),
+    );
+
+    let mut base_polys = FlatPolygons::new();
+    let mut post_polys = FlatPolygons::new();
+    let mut head_polys = FlatPolygons::new();
+    let mut green_polys = FlatPolygons::new();
+    let mut aspect_polys = FlatPolygons::new();
+
+    append_oriented_rect(sig_pt, ux, uy, 0.38, 0.38, proj, &mut base_polys);
+    append_oriented_rect(sig_pt, ux, uy, 0.15, 0.15, proj, &mut post_polys);
+
+    let head_pt = Pt2D::new(sig_pt.x() + front_x * 0.06, sig_pt.y() + front_y * 0.06);
+    append_oriented_rect(head_pt, ux, uy, 0.38, 0.24, proj, &mut head_polys);
+
+    let lens_pt = Pt2D::new(sig_pt.x() + front_x * 0.17, sig_pt.y() + front_y * 0.17);
+    append_oriented_rect(lens_pt, ux, uy, 0.22, 0.10, proj, &mut green_polys);
+    append_oriented_rect(lens_pt, ux, uy, 0.22, 0.10, proj, &mut aspect_polys);
+
+    push_flat_polygons(out, base_polys, "rail signal base", opts.batch_multi_polygons);
+    push_flat_polygons(out, post_polys, "rail signal post", opts.batch_multi_polygons);
+    push_flat_polygons(out, head_polys, "rail signal head", opts.batch_multi_polygons);
+    push_flat_polygons(
+        out,
+        green_polys,
+        "rail signal green",
+        opts.batch_multi_polygons,
+    );
+    push_flat_polygons(
+        out,
+        aspect_polys,
+        "rail signal aspect",
+        opts.batch_multi_polygons,
+    );
 }
 
 /// Appends hollow 3D concrete tunnel portal arches (two side piers + elevated overhead lintel)
@@ -1069,6 +1136,11 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "rail switch frog" => (0.23, 0.105, "polished_steel"),
         "rail switch box" => (0.10, 0.36, "switch_box"),
         "rail switch rod" => (0.19, 0.06, "dark_steel"),
+        "rail signal base" => (0.00, 0.34, "concrete_wall"),
+        "rail signal post" => (0.34, 2.76, "galvanized_steel"),
+        "rail signal head" => (2.34, 1.06, "dark_steel"),
+        "rail signal green" => (2.50, 0.24, "signal_green"),
+        "rail signal aspect" => (2.96, 0.24, "signal_off"),
         "third rail insulator" => (0.10, 0.14, "ceramic"),
         "third rail" => (0.16, 0.16, "conductor_steel"),
         "funicular cable" => (0.19, 0.05, "steel_cable"),
@@ -1219,9 +1291,13 @@ fn append_tapered_frog(
     out.push_rect(c0, c1, c2, c3);
 }
 
-/// Estimates the switch-blade toe position, track direction, and safe outer side (`-1.0` or `1.0`)
-/// away from the diverging branch so the trackside point machine never lands between rails.
-fn estimate_switch_point_machine(c0: &PolyLine, c1: &PolyLine) -> Option<(Pt2D, f64, f64, f64)> {
+/// Estimates the switch-blade toe position, track direction, safe outer side (`-1.0` or `1.0`)
+/// away from the diverging branch, and approach sign (`-1.0` or `1.0` along `(ux, uy)` toward the
+/// switch toe) so trackside point machines and wayside signals never land between rails.
+fn estimate_switch_point_machine(
+    c0: &PolyLine,
+    c1: &PolyLine,
+) -> Option<(Pt2D, f64, f64, f64, f64)> {
     let l0 = c0.length().inner_meters();
     let l1 = c1.length().inner_meters();
     if l0 < 2.2 || l1 < 2.2 {
@@ -1243,7 +1319,11 @@ fn estimate_switch_point_machine(c0: &PolyLine, c1: &PolyLine) -> Option<(Pt2D, 
         e0.dist_to(s1).inner_meters()
     };
 
-    let toe_frac = if d_start <= d_end { 0.18 } else { 0.82 };
+    let (toe_frac, toe_sign) = if d_start <= d_end {
+        (0.18, -1.0)
+    } else {
+        (0.82, 1.0)
+    };
     let (blade_pt, (ux, uy)) = sample_point_and_dir(c0, l0 * toe_frac)?;
 
     let mid0 = sample_point_and_dir(c0, l0 * 0.5)?.0;
@@ -1253,7 +1333,7 @@ fn estimate_switch_point_machine(c0: &PolyLine, c1: &PolyLine) -> Option<(Pt2D, 
     let diverge_dot = (mid1.x() - mid0.x()) * nx + (mid1.y() - mid0.y()) * ny;
     let box_side = if diverge_dot >= 0.0 { -1.0 } else { 1.0 };
 
-    Some((blade_pt, ux, uy, box_side))
+    Some((blade_pt, ux, uy, box_side, toe_sign))
 }
 
 fn sample_point_and_dir(pl: &PolyLine, target_d: f64) -> Option<(Pt2D, (f64, f64))> {
@@ -1445,9 +1525,11 @@ pub(super) fn render_railway_platform(
                     }
                 }
 
-                // Waiting benches placed cleanly in the bays between shelter pillars.
+                // Waiting benches + central tinted glass windscreen divider placed cleanly in the
+                // bays between shelter pillars so island platforms serve both boarding sides.
                 if n_pillars >= 2 {
                     let mut bench_polys = FlatPolygons::new();
+                    let mut windscreen_polys = FlatPolygons::new();
                     for idx in 0..(n_pillars - 1) {
                         let f0 = 0.12 + 0.76 * (idx as f64 / (n_pillars - 1) as f64);
                         let f1 = 0.12 + 0.76 * ((idx + 1) as f64 / (n_pillars - 1) as f64);
@@ -1456,6 +1538,15 @@ pub(super) fn render_railway_platform(
                             sample_point_and_dir(&canopy_pl, canopy_len * mid_frac)
                         {
                             append_oriented_rect(pt, ux, uy, 0.52, 1.85, proj, &mut bench_polys);
+                            append_oriented_rect(
+                                pt,
+                                ux,
+                                uy,
+                                0.07,
+                                1.85,
+                                proj,
+                                &mut windscreen_polys,
+                            );
                         }
                     }
                     let b_start = out.len();
@@ -1470,6 +1561,21 @@ pub(super) fn render_railway_platform(
                             f.base_height_m = Some(plat_h);
                             f.height_m = Some(0.46);
                             f.material = Some("wood");
+                        }
+                    }
+
+                    let w_start = out.len();
+                    push_flat_polygons(
+                        out,
+                        windscreen_polys,
+                        "rail platform windscreen",
+                        opts.batch_multi_polygons,
+                    );
+                    if opts.emit_3d_attributes {
+                        for f in &mut out[w_start..] {
+                            f.base_height_m = Some(plat_h + 0.46);
+                            f.height_m = Some(1.62);
+                            f.material = Some("tinted_glass");
                         }
                     }
                 }
@@ -1503,6 +1609,59 @@ pub(super) fn render_railway_platform(
                         f.material = Some("shelter_canopy");
                     }
                     out.push(f);
+                }
+            }
+
+            // Ticket vending / fare validator kiosks placed near both open landing ends of longer
+            // platforms (outside the shelter canopy span) with illuminated approach-facing screens.
+            if total_len >= 18.0 && plat_w >= 2.4 {
+                let mut kiosk_polys = FlatPolygons::new();
+                let mut screen_polys = FlatPolygons::new();
+                for &(frac, face_sign) in &[(0.14, -1.0_f64), (0.86, 1.0_f64)] {
+                    if let Some((pt, (ux, uy))) = sample_point_and_dir(&center, total_len * frac) {
+                        append_oriented_rect(pt, ux, uy, 0.56, 0.62, proj, &mut kiosk_polys);
+                        let screen_pt = Pt2D::new(
+                            pt.x() + ux * (face_sign * 0.31),
+                            pt.y() + uy * (face_sign * 0.31),
+                        );
+                        append_oriented_rect(
+                            screen_pt,
+                            ux,
+                            uy,
+                            0.40,
+                            0.06,
+                            proj,
+                            &mut screen_polys,
+                        );
+                    }
+                }
+                let k_start = out.len();
+                push_flat_polygons(
+                    out,
+                    kiosk_polys,
+                    "rail platform kiosk",
+                    opts.batch_multi_polygons,
+                );
+                if opts.emit_3d_attributes {
+                    for f in &mut out[k_start..] {
+                        f.base_height_m = Some(plat_h);
+                        f.height_m = Some(1.56);
+                        f.material = Some("transit_kiosk");
+                    }
+                }
+                let sc_start = out.len();
+                push_flat_polygons(
+                    out,
+                    screen_polys,
+                    "rail platform screen",
+                    opts.batch_multi_polygons,
+                );
+                if opts.emit_3d_attributes {
+                    for f in &mut out[sc_start..] {
+                        f.base_height_m = Some(plat_h + 0.94);
+                        f.height_m = Some(0.44);
+                        f.material = Some("screen_glow");
+                    }
                 }
             }
         }
