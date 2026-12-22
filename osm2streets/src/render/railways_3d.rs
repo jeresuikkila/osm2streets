@@ -89,31 +89,97 @@ pub(super) fn append_sleeper_and_fastener_rings(
             let fnx = nx_u * f_across;
             let fny = ny_u * f_across;
 
-            while next_sleeper <= seg_end && next_sleeper < max_dist {
-                let along = next_sleeper - dist_so_far;
-                let cx = p0.x() + ux * along;
-                let cy = p0.y() + uy * along;
+            if !proj.rounds() {
+                let along0 = next_sleeper - dist_so_far;
+                let [mut c_lon, mut c_lat] =
+                    proj.project_xy_raw(p0.x() + ux * along0, p0.y() + uy * along0);
+                let [step_lon, step_lat] = proj.delta_xy(ux * spacing, uy * spacing);
 
-                let c0 = proj.project_xy(cx - tx - nx, cy - ty - ny);
-                let c1 = proj.project_xy(cx + tx - nx, cy + ty - ny);
-                let c2 = proj.project_xy(cx + tx + nx, cy + ty + ny);
-                let c3 = proj.project_xy(cx - tx + nx, cy - ty + ny);
-                out_sleepers.push_rect(c0, c1, c2, c3);
+                let s0 = proj.delta_xy(-tx - nx, -ty - ny);
+                let s1 = proj.delta_xy(tx - nx, ty - ny);
+                let s2 = proj.delta_xy(tx + nx, ty + ny);
+                let s3 = proj.delta_xy(-tx + nx, -ty + ny);
 
                 if let Some(ref mut fast) = out_fasteners {
-                    for side in [-1.0, 1.0] {
-                        let fx = cx + nx_u * (side * half_gauge);
-                        let fy = cy + ny_u * (side * half_gauge);
+                    let [g_lon, g_lat] = proj.delta_xy(nx_u * half_gauge, ny_u * half_gauge);
+                    let f0 = proj.delta_xy(-ftx - fnx, -fty - fny);
+                    let f1 = proj.delta_xy(ftx - fnx, fty - fny);
+                    let f2 = proj.delta_xy(ftx + fnx, fty + fny);
+                    let f3 = proj.delta_xy(-ftx + fnx, -fty + fny);
 
-                        let p_0 = proj.project_xy(fx - ftx - fnx, fy - fty - fny);
-                        let p_1 = proj.project_xy(fx + ftx - fnx, fy + fty - fny);
-                        let p_2 = proj.project_xy(fx + ftx + fnx, fy + fty + fny);
-                        let p_3 = proj.project_xy(fx - ftx + fnx, fy - fty + fny);
-                        fast.push_rect(p_0, p_1, p_2, p_3);
+                    let fl0 = [-g_lon + f0[0], -g_lat + f0[1]];
+                    let fl1 = [-g_lon + f1[0], -g_lat + f1[1]];
+                    let fl2 = [-g_lon + f2[0], -g_lat + f2[1]];
+                    let fl3 = [-g_lon + f3[0], -g_lat + f3[1]];
+
+                    let fr0 = [g_lon + f0[0], g_lat + f0[1]];
+                    let fr1 = [g_lon + f1[0], g_lat + f1[1]];
+                    let fr2 = [g_lon + f2[0], g_lat + f2[1]];
+                    let fr3 = [g_lon + f3[0], g_lat + f3[1]];
+
+                    while next_sleeper <= seg_end && next_sleeper < max_dist {
+                        out_sleepers.push_rect(
+                            [c_lon + s0[0], c_lat + s0[1]],
+                            [c_lon + s1[0], c_lat + s1[1]],
+                            [c_lon + s2[0], c_lat + s2[1]],
+                            [c_lon + s3[0], c_lat + s3[1]],
+                        );
+                        fast.push_rect(
+                            [c_lon + fl0[0], c_lat + fl0[1]],
+                            [c_lon + fl1[0], c_lat + fl1[1]],
+                            [c_lon + fl2[0], c_lat + fl2[1]],
+                            [c_lon + fl3[0], c_lat + fl3[1]],
+                        );
+                        fast.push_rect(
+                            [c_lon + fr0[0], c_lat + fr0[1]],
+                            [c_lon + fr1[0], c_lat + fr1[1]],
+                            [c_lon + fr2[0], c_lat + fr2[1]],
+                            [c_lon + fr3[0], c_lat + fr3[1]],
+                        );
+                        c_lon += step_lon;
+                        c_lat += step_lat;
+                        next_sleeper += spacing;
+                    }
+                } else {
+                    while next_sleeper <= seg_end && next_sleeper < max_dist {
+                        out_sleepers.push_rect(
+                            [c_lon + s0[0], c_lat + s0[1]],
+                            [c_lon + s1[0], c_lat + s1[1]],
+                            [c_lon + s2[0], c_lat + s2[1]],
+                            [c_lon + s3[0], c_lat + s3[1]],
+                        );
+                        c_lon += step_lon;
+                        c_lat += step_lat;
+                        next_sleeper += spacing;
                     }
                 }
+            } else {
+                while next_sleeper <= seg_end && next_sleeper < max_dist {
+                    let along = next_sleeper - dist_so_far;
+                    let cx = p0.x() + ux * along;
+                    let cy = p0.y() + uy * along;
 
-                next_sleeper += spacing;
+                    let c0 = proj.project_xy(cx - tx - nx, cy - ty - ny);
+                    let c1 = proj.project_xy(cx + tx - nx, cy + ty - ny);
+                    let c2 = proj.project_xy(cx + tx + nx, cy + ty + ny);
+                    let c3 = proj.project_xy(cx - tx + nx, cy - ty + ny);
+                    out_sleepers.push_rect(c0, c1, c2, c3);
+
+                    if let Some(ref mut fast) = out_fasteners {
+                        for side in [-1.0, 1.0] {
+                            let fx = cx + nx_u * (side * half_gauge);
+                            let fy = cy + ny_u * (side * half_gauge);
+
+                            let p_0 = proj.project_xy(fx - ftx - fnx, fy - fty - fny);
+                            let p_1 = proj.project_xy(fx + ftx - fnx, fy + fty - fny);
+                            let p_2 = proj.project_xy(fx + ftx + fnx, fy + fty + fny);
+                            let p_3 = proj.project_xy(fx - ftx + fnx, fy - fty + fny);
+                            fast.push_rect(p_0, p_1, p_2, p_3);
+                        }
+                    }
+
+                    next_sleeper += spacing;
+                }
             }
         }
         dist_so_far = seg_end;

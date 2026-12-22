@@ -257,7 +257,7 @@ pub(super) fn serialize_rail_features_compact(
     precision_decimals: u8,
 ) -> Result<String> {
     let est_verts: usize = features.iter().map(|f| f.polys.coords.len()).sum();
-    let capacity = 64 + features.len() * 192 + est_verts * 26;
+    let capacity = 64 + features.len() * 256 + est_verts * 29;
     let mut buf: Vec<u8> = Vec::with_capacity(capacity);
     buf.extend_from_slice(br#"{"type":"FeatureCollection","features":["#);
 
@@ -371,28 +371,17 @@ pub(super) fn serialize_rail_features_compact(
 
 #[inline]
 fn write_ring_flat(buf: &mut Vec<u8>, ring: &[[f64; 2]], prec: Option<usize>) -> Result<()> {
-    buf.push(b'[');
-    if let Some(p) = prec {
-        let scale = POW10_U64[p];
-        let scale_f = scale as f64;
-        for (vi, &[x, y]) in ring.iter().enumerate() {
-            if x.is_finite() && y.is_finite() && x.abs() < 1000.0 && y.abs() < 1000.0 {
-                let mut tmp = [0u8; 48];
-                let mut pos = 0usize;
-                if vi > 0 {
-                    tmp[pos] = b',';
-                    pos += 1;
-                }
-                tmp[pos] = b'[';
-                pos += 1;
-                pos += fmt_gps_fixed(x, p, scale, scale_f, &mut tmp[pos..]);
-                tmp[pos] = b',';
-                pos += 1;
-                pos += fmt_gps_fixed(y, p, scale, scale_f, &mut tmp[pos..]);
-                tmp[pos] = b']';
-                pos += 1;
-                buf.extend_from_slice(&tmp[..pos]);
-            } else {
+    match prec {
+        // Monomorphized const-precision fast paths allow LLVM to replace 64-bit `div` with magic
+        // multiply-shift and fully unroll the 2-digit fractional formatting loop.
+        Some(7) => write_ring_fixed::<7>(buf, ring),
+        Some(6) => write_ring_fixed::<6>(buf, ring),
+        Some(8) => write_ring_fixed::<8>(buf, ring),
+        Some(5) => write_ring_fixed::<5>(buf, ring),
+        Some(p) => write_ring_fixed_dyn(buf, ring, p),
+        None => {
+            buf.push(b'[');
+            for (vi, &[x, y]) in ring.iter().enumerate() {
                 if vi > 0 {
                     buf.push(b',');
                 }
@@ -402,28 +391,128 @@ fn write_ring_flat(buf: &mut Vec<u8>, ring: &[[f64; 2]], prec: Option<usize>) ->
                 serde_json::to_writer(&mut *buf, &y)?;
                 buf.push(b']');
             }
+            buf.push(b']');
+            Ok(())
         }
-    } else {
-        for (vi, &[x, y]) in ring.iter().enumerate() {
-            if vi > 0 {
-                buf.push(b',');
+    }
+}
+
+fn write_ring_fixed<const P: usize>(buf: &mut Vec<u8>, ring: &[[f64; 2]]) -> Result<()> {
+    buf.reserve(ring.len() * 30 + 2);
+    buf.push(b'[');
+    let last_idx = ring.len().saturating_sub(1);
+    let mut v0_range: Option<(usize, usize)> = None;
+
+    for (vi, &[x, y]) in ring.iter().enumerate() {
+        // Every closed polygon ring repeats vertex 0 as its last vertex — reuse its formatted
+        // `[lon,lat]` bytes directly instead of reformatting ~20% of all coordinates!
+        if vi == last_idx && vi > 0 {
+            if let Some((s, e)) = v0_range {
+                if x == ring[0][0] && y == ring[0][1] {
+                    buf.push(b',');
+                    buf.extend_from_within(s..e);
+                    continue;
+                }
             }
+        }
+        if vi > 0 {
+            buf.push(b',');
+        }
+        let v_start = buf.len();
+        if x.is_finite() && y.is_finite() && x.abs() < 1000.0 && y.abs() < 1000.0 {
+            let mut tmp = [0u8; 44];
+            tmp[0] = b'[';
+            let mut pos = 1 + fmt_gps_fixed_const::<P>(x, &mut tmp[1..]);
+            tmp[pos] = b',';
+            pos += 1;
+            pos += fmt_gps_fixed_const::<P>(y, &mut tmp[pos..]);
+            tmp[pos] = b']';
+            buf.extend_from_slice(&tmp[..=pos]);
+        } else {
             buf.push(b'[');
             serde_json::to_writer(&mut *buf, &x)?;
             buf.push(b',');
             serde_json::to_writer(&mut *buf, &y)?;
             buf.push(b']');
         }
+        if vi == 0 {
+            v0_range = Some((v_start, buf.len()));
+        }
     }
     buf.push(b']');
     Ok(())
+}
+
+fn write_ring_fixed_dyn(buf: &mut Vec<u8>, ring: &[[f64; 2]], p: usize) -> Result<()> {
+    buf.reserve(ring.len() * 30 + 2);
+    buf.push(b'[');
+    let scale = POW10_U64[p];
+    let scale_f = scale as f64;
+    let last_idx = ring.len().saturating_sub(1);
+    let mut v0_range: Option<(usize, usize)> = None;
+
+    for (vi, &[x, y]) in ring.iter().enumerate() {
+        if vi == last_idx && vi > 0 {
+            if let Some((s, e)) = v0_range {
+                if x == ring[0][0] && y == ring[0][1] {
+                    buf.push(b',');
+                    buf.extend_from_within(s..e);
+                    continue;
+                }
+            }
+        }
+        if vi > 0 {
+            buf.push(b',');
+        }
+        let v_start = buf.len();
+        if x.is_finite() && y.is_finite() && x.abs() < 1000.0 && y.abs() < 1000.0 {
+            let mut tmp = [0u8; 44];
+            tmp[0] = b'[';
+            let mut pos = 1 + fmt_gps_fixed(x, p, scale, scale_f, &mut tmp[1..]);
+            tmp[pos] = b',';
+            pos += 1;
+            pos += fmt_gps_fixed(y, p, scale, scale_f, &mut tmp[pos..]);
+            tmp[pos] = b']';
+            buf.extend_from_slice(&tmp[..=pos]);
+        } else {
+            buf.push(b'[');
+            serde_json::to_writer(&mut *buf, &x)?;
+            buf.push(b',');
+            serde_json::to_writer(&mut *buf, &y)?;
+            buf.push(b']');
+        }
+        if vi == 0 {
+            v0_range = Some((v_start, buf.len()));
+        }
+    }
+    buf.push(b']');
+    Ok(())
+}
+
+/// Branchless inline half-away-from-zero rounding to `i64` (avoids glibc `call round@PLT` on
+/// baseline x86-64 targets while staying exact for all finite GPS coordinates `|v| < 1000`).
+#[inline(always)]
+fn round_to_i64_fast(scaled: f64) -> i64 {
+    if scaled >= 0.0 {
+        (scaled + 0.5) as i64
+    } else {
+        (scaled - 0.5) as i64
+    }
+}
+
+/// Const-precision division-free GPS coordinate formatter (`P` in `1..=9`).
+#[inline(always)]
+fn fmt_gps_fixed_const<const P: usize>(v: f64, out: &mut [u8]) -> usize {
+    let scale: u64 = POW10_U64[P];
+    let scale_f: f64 = scale as f64;
+    fmt_gps_fixed(v, P, scale, scale_f, out)
 }
 
 /// Formats a GPS coordinate (`|v| < 1000.0`, `p` in `1..=9`) into `out` (at least 16 bytes)
 /// using division-free u32 arithmetic and a 2-digit lookup table. Returns bytes written.
 #[inline(always)]
 fn fmt_gps_fixed(v: f64, p: usize, scale: u64, scale_f: f64, out: &mut [u8]) -> usize {
-    let scaled = (v * scale_f).round() as i64;
+    let scaled = round_to_i64_fast(v * scale_f);
     if scaled == 0 {
         out[0] = b'0';
         return 1;
@@ -486,7 +575,7 @@ fn fmt_gps_fixed(v: f64, p: usize, scale: u64, scale_f: f64, out: &mut [u8]) -> 
 fn write_small_float(buf: &mut Vec<u8>, v: f64) -> Result<()> {
     if v.is_finite() && v.abs() < 1000.0 {
         let mut tmp = [0u8; 20];
-        let n = fmt_gps_fixed(v, 4, 10_000, 10_000.0, &mut tmp);
+        let n = fmt_gps_fixed_const::<4>(v, &mut tmp);
         buf.extend_from_slice(&tmp[..n]);
     } else {
         serde_json::to_writer(buf, &v)?;
