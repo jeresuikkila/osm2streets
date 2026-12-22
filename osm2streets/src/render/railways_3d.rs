@@ -346,9 +346,12 @@ pub(super) fn append_catenary_features(
     }
     push_flat_polygons(out, wire_polys, "catenary wire", opts.batch_multi_polygons);
 
-    // 2. Dedicated right-of-way catenary truss: upper messenger wire + trackside masts/footings
-    // (omitted on embedded streetcars so poles never land in adjacent car lanes).
+    // 2. Embedded streetcars get transverse overhead span wires + suspension hanger clamps at
+    // CloseUp3D (instead of trackside poles that would land in driving lanes).
     if info.embedded {
+        if opts.lod == RailwayLod::CloseUp3D {
+            append_embedded_catenary_spans(center, 7.2, proj, opts, out);
+        }
         return;
     }
 
@@ -463,6 +466,189 @@ pub(super) fn append_catenary_features(
     push_flat_polygons(out, mast_polys, "catenary mast", opts.batch_multi_polygons);
     push_flat_polygons(out, arm_polys, "catenary arm", opts.batch_multi_polygons);
     push_flat_polygons(out, stay_polys, "catenary stay", opts.batch_multi_polygons);
+}
+
+/// Appends transverse overhead trolley span wires (5.56 m) and dark suspension hanger clamps
+/// (5.44–5.62 m) every ~24 m along embedded streetcar avenues at `CloseUp3D`.
+pub(super) fn append_embedded_catenary_spans(
+    center: &PolyLine,
+    span_width: f64,
+    proj: &GpsProjector,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<RailFeature>,
+) {
+    let total_len = center.length().inner_meters();
+    if total_len < 5.0 {
+        return;
+    }
+    let spacing: f64 = 24.0;
+    let first_d = (spacing * 0.35).min(total_len * 0.5);
+    let max_d = (total_len - 2.0).max(first_d + 0.1);
+
+    let mut span_polys = FlatPolygons::new();
+    let mut hanger_polys = FlatPolygons::new();
+    let mut dist_so_far = 0.0;
+    let mut next_d = first_d;
+
+    for pair in center.points().windows(2) {
+        let (p0, p1) = (pair[0], pair[1]);
+        let dx = p1.x() - p0.x();
+        let dy = p1.y() - p0.y();
+        let seg_len = dx.hypot(dy);
+        if seg_len < 1e-6 {
+            continue;
+        }
+        let seg_end = dist_so_far + seg_len;
+        if next_d <= seg_end {
+            let inv_len = 1.0 / seg_len;
+            let ux = dx * inv_len;
+            let uy = dy * inv_len;
+            while next_d <= seg_end && next_d <= max_d {
+                let along = next_d - dist_so_far;
+                let pt = Pt2D::new(p0.x() + ux * along, p0.y() + uy * along);
+                append_oriented_rect(pt, ux, uy, span_width, 0.045, proj, &mut span_polys);
+                append_oriented_rect(pt, ux, uy, 0.18, 0.16, proj, &mut hanger_polys);
+                next_d += spacing;
+            }
+        }
+        dist_so_far = seg_end;
+        if next_d > max_d {
+            break;
+        }
+    }
+
+    push_flat_polygons(out, span_polys, "catenary span", opts.batch_multi_polygons);
+    push_flat_polygons(
+        out,
+        hanger_polys,
+        "catenary hanger",
+        opts.batch_multi_polygons,
+    );
+}
+
+/// Appends ceramic insulator pedestals every ~3.2 m beneath 3rd-rail (and center 4th-rail)
+/// conductor rails at `CloseUp3D` using affine GPS stepping (zero per-insulator heap allocations).
+pub(super) fn append_third_rail_insulators(
+    track_centers: &[PolyLine],
+    side_offset: f64,
+    include_center_fourth: bool,
+    proj: &GpsProjector,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<RailFeature>,
+) {
+    let spacing: f64 = 3.2;
+    let half_across = 0.13;
+    let half_along = 0.10;
+    let mut ins_polys = FlatPolygons::new();
+
+    for track in track_centers {
+        let total_len = track.length().inner_meters();
+        if total_len < 1.2 {
+            continue;
+        }
+        let first_d = 0.65_f64.min(total_len * 0.25);
+        let max_d = total_len - first_d;
+        if first_d >= max_d {
+            continue;
+        }
+        let est = ((max_d - first_d) / spacing).ceil().max(0.0) as usize + 1;
+        ins_polys.reserve_rects(if include_center_fourth { est * 2 } else { est });
+
+        let mut dist_so_far = 0.0;
+        let mut next_d = first_d;
+        for pair in track.points().windows(2) {
+            let (p0, p1) = (pair[0], pair[1]);
+            let dx = p1.x() - p0.x();
+            let dy = p1.y() - p0.y();
+            let seg_len = dx.hypot(dy);
+            if seg_len < 1e-6 {
+                continue;
+            }
+            let seg_end = dist_so_far + seg_len;
+            if next_d <= seg_end {
+                let inv_len = 1.0 / seg_len;
+                let ux = dx * inv_len;
+                let uy = dy * inv_len;
+                let nx_u = -uy;
+                let ny_u = ux;
+                let tx = ux * half_along;
+                let ty = uy * half_along;
+                let nx = nx_u * half_across;
+                let ny = ny_u * half_across;
+
+                if !proj.rounds() {
+                    let along0 = next_d - dist_so_far;
+                    let [mut c_lon, mut c_lat] =
+                        proj.project_xy_raw(p0.x() + ux * along0, p0.y() + uy * along0);
+                    let [step_lon, step_lat] = proj.delta_xy(ux * spacing, uy * spacing);
+                    let [off_lon, off_lat] = proj.delta_xy(nx_u * side_offset, ny_u * side_offset);
+                    let i0 = proj.delta_xy(-tx - nx, -ty - ny);
+                    let i1 = proj.delta_xy(tx - nx, ty - ny);
+                    let i2 = proj.delta_xy(tx + nx, ty + ny);
+                    let i3 = proj.delta_xy(-tx + nx, -ty + ny);
+
+                    let s0 = [off_lon + i0[0], off_lat + i0[1]];
+                    let s1 = [off_lon + i1[0], off_lat + i1[1]];
+                    let s2 = [off_lon + i2[0], off_lat + i2[1]];
+                    let s3 = [off_lon + i3[0], off_lat + i3[1]];
+
+                    while next_d <= seg_end && next_d <= max_d {
+                        ins_polys.push_rect(
+                            [c_lon + s0[0], c_lat + s0[1]],
+                            [c_lon + s1[0], c_lat + s1[1]],
+                            [c_lon + s2[0], c_lat + s2[1]],
+                            [c_lon + s3[0], c_lat + s3[1]],
+                        );
+                        if include_center_fourth {
+                            ins_polys.push_rect(
+                                [c_lon + i0[0], c_lat + i0[1]],
+                                [c_lon + i1[0], c_lat + i1[1]],
+                                [c_lon + i2[0], c_lat + i2[1]],
+                                [c_lon + i3[0], c_lat + i3[1]],
+                            );
+                        }
+                        c_lon += step_lon;
+                        c_lat += step_lat;
+                        next_d += spacing;
+                    }
+                } else {
+                    while next_d <= seg_end && next_d <= max_d {
+                        let along = next_d - dist_so_far;
+                        let cx = p0.x() + ux * along;
+                        let cy = p0.y() + uy * along;
+                        let sx = cx + nx_u * side_offset;
+                        let sy = cy + ny_u * side_offset;
+                        ins_polys.push_rect(
+                            proj.project_xy(sx - tx - nx, sy - ty - ny),
+                            proj.project_xy(sx + tx - nx, sy + ty - ny),
+                            proj.project_xy(sx + tx + nx, sy + ty + ny),
+                            proj.project_xy(sx - tx + nx, sy - ty + ny),
+                        );
+                        if include_center_fourth {
+                            ins_polys.push_rect(
+                                proj.project_xy(cx - tx - nx, cy - ty - ny),
+                                proj.project_xy(cx + tx - nx, cy + ty - ny),
+                                proj.project_xy(cx + tx + nx, cy + ty + ny),
+                                proj.project_xy(cx - tx + nx, cy - ty + ny),
+                            );
+                        }
+                        next_d += spacing;
+                    }
+                }
+            }
+            dist_so_far = seg_end;
+            if next_d > max_d {
+                break;
+            }
+        }
+    }
+
+    push_flat_polygons(
+        out,
+        ins_polys,
+        "third rail insulator",
+        opts.batch_multi_polygons,
+    );
 }
 
 /// Appends terminus buffer stops with red impact crossbeam plus, at `High`/`CloseUp3D`,
@@ -779,6 +965,7 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "rail switch frog" => (0.23, 0.105, "polished_steel"),
         "rail switch box" => (0.10, 0.36, "switch_box"),
         "rail switch rod" => (0.19, 0.06, "dark_steel"),
+        "third rail insulator" => (0.10, 0.14, "ceramic"),
         "third rail" => (0.16, 0.16, "conductor_steel"),
         "funicular cable" => (0.19, 0.05, "steel_cable"),
         "monorail beam" => (0.00, 1.25, "concrete"),
@@ -794,17 +981,24 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "catenary mast" => (0.36, 6.04, "galvanized_steel"),
         "catenary arm" => (5.55, 0.13, "galvanized_steel"),
         "catenary stay" => (6.10, 0.10, "galvanized_steel"),
+        "catenary span" => (5.56, 0.04, "steel_cable"),
+        "catenary hanger" => (5.44, 0.18, "dark_steel"),
         "catenary wire" => (5.45, 0.05, "copper_wire"),
         "catenary messenger" => (6.08, 0.04, "copper_wire"),
         "rail low" => (0.02, 0.08, "steel"),
         "rail map bridge deck" => (0.005, 0.008, "map_casing"),
-        "rail map casing" | "tram map casing" | "transit map halo" | "rail map bridge" => {
-            (0.01, 0.01, "map_casing")
-        }
+        "rail map casing"
+        | "tram map casing"
+        | "transit map halo"
+        | "rail map bridge"
+        | "rail map crossing halo" => (0.01, 0.01, "map_casing"),
         "rail map line" | "tram map line" | "transit map line" => (0.02, 0.015, "map_line"),
-        "rail map dash" | "rail map tick" | "tram map tick" | "transit map highlight" => {
-            (0.035, 0.015, "map_accent")
-        }
+        "rail map dash"
+        | "rail map tick"
+        | "tram map tick"
+        | "rail map terminus"
+        | "rail map crossing"
+        | "transit map highlight" => (0.035, 0.015, "map_accent"),
         _ => (0.01, 0.05, "generic"),
     }
 }
