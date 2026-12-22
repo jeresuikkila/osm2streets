@@ -1114,12 +1114,52 @@ fn render_railway_road(
     } else {
         ParallelSides::default()
     };
+    let parallel_bed_sides = if opts.unify_parallel_corridors
+        && !info.is_bridge
+        && !info.embedded
+        && matches!(
+            info.surface,
+            RailwaySurface::Ballast | RailwaySurface::ConcreteSlab
+        ) {
+        detect_parallel_sides(
+            &center,
+            &[road.id],
+            road.layer,
+            half_bed,
+            false,
+            explicit_rails,
+        )
+    } else {
+        ParallelSides::default()
+    };
+    // Only fuse adjacent double-track formations (<= bed_width + 1.4 m center-to-center) so wide
+    // street medians and island boarding platforms remain cleanly open.
+    let max_bed_fuse = bed_width + 1.4;
+    let fuse_bed_neg = parallel_bed_sides.neg && parallel_bed_sides.neg_dist <= max_bed_fuse;
+    let fuse_bed_pos = parallel_bed_sides.pos && parallel_bed_sides.pos_dist <= max_bed_fuse;
 
     let should_draw_bed = opts.draw_track_bed && (!info.embedded || opts.draw_embedded_track_bed);
     if should_draw_bed {
         if opts.draw_ballast_shoulders && info.surface == RailwaySurface::Ballast {
-            if let Some(polys) = center_spine.centered_flat(bed_width + 1.35, gps) {
-                out.push(RailFeature::new("rail ballast shoulder", polys));
+            let sh_left = if fuse_bed_neg {
+                (parallel_bed_sides.neg_dist * 0.5 + 0.12).clamp(half_bed, half_bed + 0.9)
+            } else {
+                half_bed + 0.675
+            };
+            let sh_right = if fuse_bed_pos {
+                (parallel_bed_sides.pos_dist * 0.5 + 0.12).clamp(half_bed, half_bed + 0.9)
+            } else {
+                half_bed + 0.675
+            };
+            let mut sh_polys = FlatPolygons::new();
+            center_spine.append_offset_ring(
+                (sh_right - sh_left) * 0.5,
+                sh_left + sh_right,
+                gps,
+                &mut sh_polys,
+            );
+            if !sh_polys.is_empty() {
+                out.push(RailFeature::new("rail ballast shoulder", sh_polys));
             }
         }
         let bed_type = surface_bed_type(info.surface);
@@ -1145,6 +1185,27 @@ fn render_railway_road(
             );
             if !deck_polys.is_empty() {
                 out.push(RailFeature::new(bed_type, deck_polys));
+            }
+        } else if fuse_bed_neg || fuse_bed_pos {
+            let left_ext = if fuse_bed_neg {
+                (parallel_bed_sides.neg_dist * 0.5 + 0.12).clamp(half_bed, half_bed + 0.9)
+            } else {
+                half_bed
+            };
+            let right_ext = if fuse_bed_pos {
+                (parallel_bed_sides.pos_dist * 0.5 + 0.12).clamp(half_bed, half_bed + 0.9)
+            } else {
+                half_bed
+            };
+            let mut bed_polys = FlatPolygons::new();
+            center_spine.append_offset_ring(
+                (right_ext - left_ext) * 0.5,
+                left_ext + right_ext,
+                gps,
+                &mut bed_polys,
+            );
+            if !bed_polys.is_empty() {
+                out.push(RailFeature::new(bed_type, bed_polys));
             }
         } else if let Some(polys) = center_spine.centered_flat(bed_width, gps) {
             out.push(RailFeature::new(bed_type, polys));
@@ -1383,6 +1444,7 @@ fn render_railway_road(
         };
         super::railways_3d::append_catenary_features(
             &center,
+            &track_centers,
             &track_spines,
             bed_width,
             info,
@@ -4380,5 +4442,86 @@ mod tests {
         assert!(!types_high.contains(&"rail bridge handrail"));
         assert!(!types_high.contains(&"rail bridge post"));
         assert!(!types_high.contains(&"rail cable trough"));
+    }
+
+    #[test]
+    fn test_catenary_droppers_insulators_and_unified_ballast() {
+        // Two parallel electrified ballasted tracks 4.6 m apart (leaving a 0.6 m gap before fusion)
+        let mut net = StreetNetwork::blank();
+        let mut bounds = GPSBounds::new();
+        bounds.update(LonLat::new(-122.34, 47.62));
+        bounds.update(LonLat::new(-122.33, 47.63));
+        net.gps_bounds = bounds;
+        let mut tags = Tags::empty();
+        tags.insert("railway", "rail");
+        tags.insert("electrified", "contact_line");
+        for y in [0.0, 4.6] {
+            let a = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(0.0, y),
+                IntersectionKind::Terminus,
+                IntersectionControl::Uncontrolled,
+            );
+            let b = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(50.0, y),
+                IntersectionKind::Terminus,
+                IntersectionControl::Uncontrolled,
+            );
+            let rid = net.next_road_id();
+            net.insert_road(Road::new(
+                rid,
+                Vec::new(),
+                a,
+                b,
+                PolyLine::must_new(vec![Pt2D::new(0.0, y), Pt2D::new(50.0, y)]),
+                tags.clone(),
+                &MapConfig::default(),
+            ));
+        }
+
+        let feats_3d = net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        let types_3d: Vec<_> = feats_3d
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(types_3d.contains(&"catenary dropper"));
+        assert!(types_3d.contains(&"catenary insulator"));
+
+        // Verify unified ballast spans the 4.0 m inter-track gap (width > single-track 3.6 m)
+        let mut ununified_opts = RailwayRenderOptions::for_lod(RailwayLod::High);
+        ununified_opts.unify_parallel_corridors = false;
+        let feats_un = net.railway_features(&Filter::All, &ununified_opts).unwrap();
+        let feats_uni = net
+            .railway_features(&Filter::All, &RailwayRenderOptions::for_lod(RailwayLod::High))
+            .unwrap();
+
+        let ballast_lat_span = |feats: &[geojson::Feature]| -> f64 {
+            let f = feats
+                .iter()
+                .find(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail ballast"))
+                .unwrap();
+            let geojson::Value::Polygon(rings) = &f.geometry.as_ref().unwrap().value else {
+                panic!("expected Polygon");
+            };
+            let min_lat = rings[0].iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let max_lat = rings[0].iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+            max_lat - min_lat
+        };
+        assert!(
+            ballast_lat_span(&feats_uni) > ballast_lat_span(&feats_un) * 1.05,
+            "Unified parallel ballast should widen across the shared interior cess"
+        );
+
+        // High LOD with draw_catenary must NOT emit CloseUp3D-only droppers or insulators
+        let mut high_cat = RailwayRenderOptions::for_lod(RailwayLod::High);
+        high_cat.draw_catenary = true;
+        let feats_hcat = net.railway_features(&Filter::All, &high_cat).unwrap();
+        assert!(!feats_hcat.iter().any(|f| matches!(
+            f.property("type").and_then(|v| v.as_str()),
+            Some("catenary dropper" | "catenary insulator")
+        )));
     }
 }
