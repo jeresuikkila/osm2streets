@@ -391,6 +391,7 @@ pub(super) struct GpsProjector {
     lat_per_m: f64,
     /// `0.0` disables rounding; otherwise `10^decimals` (e.g. `1e7` ≈ 1.1 cm, `1e8` ≈ 1.1 mm).
     round_scale: f64,
+    inv_round_scale: f64,
 }
 
 impl GpsProjector {
@@ -408,10 +409,11 @@ impl GpsProjector {
         } else {
             0.0
         };
-        let round_scale = if precision_decimals == 0 {
-            0.0
+        let (round_scale, inv_round_scale) = if precision_decimals == 0 {
+            (0.0, 0.0)
         } else {
-            10f64.powi(precision_decimals.min(10) as i32)
+            let s = 10f64.powi(precision_decimals.min(10) as i32);
+            (s, 1.0 / s)
         };
         Self {
             min_lon: gps.min_lon,
@@ -419,16 +421,44 @@ impl GpsProjector {
             lon_per_m,
             lat_per_m,
             round_scale,
+            inv_round_scale,
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    pub(super) fn rounds(&self) -> bool {
+        self.round_scale > 0.0
+    }
+
+    #[inline(always)]
+    pub(super) fn project_xy_raw(&self, x: f64, y: f64) -> [f64; 2] {
+        [self.min_lon + x * self.lon_per_m, self.max_lat - y * self.lat_per_m]
+    }
+
+    #[inline(always)]
+    pub(super) fn delta_xy(&self, dx: f64, dy: f64) -> [f64; 2] {
+        [dx * self.lon_per_m, -dy * self.lat_per_m]
+    }
+
+    #[inline(always)]
     pub(super) fn project_xy(&self, x: f64, y: f64) -> [f64; 2] {
         let mut lon = self.min_lon + x * self.lon_per_m;
         let mut lat = self.max_lat - y * self.lat_per_m;
         if self.round_scale > 0.0 {
-            lon = (lon * self.round_scale).round() / self.round_scale;
-            lat = (lat * self.round_scale).round() / self.round_scale;
+            let slon = lon * self.round_scale;
+            let slat = lat * self.round_scale;
+            let rlon = if slon >= 0.0 {
+                (slon + 0.5) as i64 as f64
+            } else {
+                (slon - 0.5) as i64 as f64
+            };
+            let rlat = if slat >= 0.0 {
+                (slat + 0.5) as i64 as f64
+            } else {
+                (slat - 0.5) as i64 as f64
+            };
+            lon = rlon * self.inv_round_scale;
+            lat = rlat * self.inv_round_scale;
         }
         [lon, lat]
     }
@@ -445,13 +475,23 @@ impl StreetNetwork {
         filter: &Filter,
         opts: &RailwayRenderOptions,
     ) -> Result<String> {
-        let rail_features = self.build_rail_features(filter, opts);
         if opts.compact_geojson {
+            // When compact fixed-precision formatting is active, `serialize_rail_features_compact`
+            // already rounds every coordinate to `coordinate_precision_decimals` in one pass,
+            // avoiding redundant intermediate float rounding and enabling pure-addition GPS steps.
+            let proj_prec = if (1..=9).contains(&opts.coordinate_precision_decimals) {
+                0
+            } else {
+                opts.coordinate_precision_decimals
+            };
+            let rail_features = self.build_rail_features(filter, opts, proj_prec);
             return super::railways_geojson::serialize_rail_features_compact(
                 &rail_features,
                 opts.coordinate_precision_decimals,
             );
         }
+        let rail_features =
+            self.build_rail_features(filter, opts, opts.coordinate_precision_decimals);
         let features: Vec<Feature> = rail_features
             .into_iter()
             .map(RailFeature::into_geojson_feature)
@@ -471,7 +511,7 @@ impl StreetNetwork {
         opts: &RailwayRenderOptions,
     ) -> Result<Vec<Feature>> {
         Ok(self
-            .build_rail_features(filter, opts)
+            .build_rail_features(filter, opts, opts.coordinate_precision_decimals)
             .into_iter()
             .map(RailFeature::into_geojson_feature)
             .collect())
@@ -481,9 +521,10 @@ impl StreetNetwork {
         &self,
         filter: &Filter,
         opts: &RailwayRenderOptions,
+        projector_precision: u8,
     ) -> Vec<RailFeature> {
         let mut features = Vec::new();
-        let proj = GpsProjector::new(&self.gps_bounds, opts.coordinate_precision_decimals);
+        let proj = GpsProjector::new(&self.gps_bounds, projector_precision);
         let gps = &proj;
         let is_map_style = opts.style != RailwayStyle::Realistic;
 
@@ -1412,18 +1453,41 @@ pub(super) fn append_sleeper_rings(
             let nx = -uy * hl;
             let ny = ux * hl;
 
-            while next_sleeper <= seg_end && next_sleeper < max_dist {
-                let along = next_sleeper - dist_so_far;
-                let cx = p0.x() + ux * along;
-                let cy = p0.y() + uy * along;
+            if !gps.rounds() {
+                let along0 = next_sleeper - dist_so_far;
+                let [mut c_lon, mut c_lat] =
+                    gps.project_xy_raw(p0.x() + ux * along0, p0.y() + uy * along0);
+                let [step_lon, step_lat] = gps.delta_xy(ux * spacing, uy * spacing);
+                let s0 = gps.delta_xy(-tx - nx, -ty - ny);
+                let s1 = gps.delta_xy(tx - nx, ty - ny);
+                let s2 = gps.delta_xy(tx + nx, ty + ny);
+                let s3 = gps.delta_xy(-tx + nx, -ty + ny);
 
-                let c0 = gps.project_xy(cx - tx - nx, cy - ty - ny);
-                let c1 = gps.project_xy(cx + tx - nx, cy + ty - ny);
-                let c2 = gps.project_xy(cx + tx + nx, cy + ty + ny);
-                let c3 = gps.project_xy(cx - tx + nx, cy - ty + ny);
+                while next_sleeper <= seg_end && next_sleeper < max_dist {
+                    out_polys.push_rect(
+                        [c_lon + s0[0], c_lat + s0[1]],
+                        [c_lon + s1[0], c_lat + s1[1]],
+                        [c_lon + s2[0], c_lat + s2[1]],
+                        [c_lon + s3[0], c_lat + s3[1]],
+                    );
+                    c_lon += step_lon;
+                    c_lat += step_lat;
+                    next_sleeper += spacing;
+                }
+            } else {
+                while next_sleeper <= seg_end && next_sleeper < max_dist {
+                    let along = next_sleeper - dist_so_far;
+                    let cx = p0.x() + ux * along;
+                    let cy = p0.y() + uy * along;
 
-                out_polys.push_rect(c0, c1, c2, c3);
-                next_sleeper += spacing;
+                    let c0 = gps.project_xy(cx - tx - nx, cy - ty - ny);
+                    let c1 = gps.project_xy(cx + tx - nx, cy + ty - ny);
+                    let c2 = gps.project_xy(cx + tx + nx, cy + ty + ny);
+                    let c3 = gps.project_xy(cx - tx + nx, cy - ty + ny);
+
+                    out_polys.push_rect(c0, c1, c2, c3);
+                    next_sleeper += spacing;
+                }
             }
         }
         dist_so_far = seg_end;
