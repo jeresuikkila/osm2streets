@@ -22,7 +22,7 @@ fn main() -> Result<()> {
     let mut areas: Vec<String> = Vec::new();
     let mut iters: usize = 5;
     let mut include_tunnels = false;
-    let mut include_embedded = false;
+    let mut include_embedded = true;
 
     let mut i = 1;
     while i < args.len() {
@@ -36,7 +36,7 @@ fn main() -> Result<()> {
                 iters = args[i].parse()?;
             }
             "--include-tunnels" => include_tunnels = true,
-            "--include-embedded" => include_embedded = true,
+            "--no-embedded" => include_embedded = false,
             other => areas.push(other.to_string()),
         }
         i += 1;
