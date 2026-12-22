@@ -137,7 +137,8 @@ pub struct RailwayRenderOptions {
     pub draw_fasteners: bool,
     /// Render flush granite/concrete header stone aprons flanking embedded streetcar tracks.
     pub draw_tram_aprons: bool,
-    /// Render check/guard rails and manganese-steel switch frog noses at 3+ arm railway turnouts.
+    /// Render check/guard rails, manganese-steel switch frog noses, trackside point machines, and
+    /// (at `CloseUp3D`) wayside color-light turnout signals at 3+ arm railway turnouts.
     pub draw_switch_details: bool,
     /// Render overhead catenary contact wires (5.45 m) and trackside masts/arms on electrified lines.
     pub draw_catenary: bool,
@@ -145,7 +146,8 @@ pub struct RailwayRenderOptions {
     pub draw_bridge_parapets: bool,
     /// Render vertical signal / gate mast posts at rail-road grade crossings.
     pub draw_crossing_posts: bool,
-    /// Render rail/tram boarding platforms (decks, tactile edges, 3D canopies) and stop/station markers.
+    /// Render rail/tram boarding platforms (decks, tactile edges, 3D canopies, windscreens, fare
+    /// kiosks) and stop/station markers.
     pub draw_platforms_and_stops: bool,
     /// Suppress interior bridge parapets, pilasters, and map bridge casings between adjacent
     /// same-layer parallel railway viaducts, and shift catenary masts onto exterior corridor edges.
@@ -2471,6 +2473,19 @@ fn render_railway_intersection(
         "rail switch box",
         opts.batch_multi_polygons,
     );
+    if need_switch_details
+        && !switch_curves.is_empty()
+        && opts.lod == RailwayLod::CloseUp3D
+        && !primary_info.is_tunnel
+    {
+        super::railways_3d::append_switch_signal(
+            &switch_curves,
+            primary_info.gauge_meters / 2.0,
+            gps,
+            opts,
+            out,
+        );
+    }
     push_flat_polygons(
         out,
         third_rail_polys,
@@ -4212,5 +4227,115 @@ mod tests {
         assert!(!ped_no_posts
             .iter()
             .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail crossing bollard")));
+    }
+
+    #[test]
+    fn test_wayside_turnout_signals_and_platform_kiosks() {
+        // 1. 3-arm pure-rail switch emits 5-part wayside color-light signal at CloseUp3D only
+        let mut net = StreetNetwork::blank();
+        let i0 = net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(0.0, 20.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let isw = net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(30.0, 20.0),
+            IntersectionKind::Intersection,
+            IntersectionControl::Uncontrolled,
+        );
+        let i1 = net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(65.0, 20.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let i2 = net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(65.0, 32.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let mut rtags = Tags::empty();
+        rtags.insert("railway", "rail");
+        for (a, b, pts) in [
+            (i0, isw, vec![Pt2D::new(0.0, 20.0), Pt2D::new(26.0, 20.0)]),
+            (isw, i1, vec![Pt2D::new(34.0, 20.0), Pt2D::new(65.0, 20.0)]),
+            (isw, i2, vec![Pt2D::new(34.0, 21.5), Pt2D::new(65.0, 32.0)]),
+        ] {
+            let rid = net.next_road_id();
+            net.insert_road(Road::new(
+                rid,
+                Vec::new(),
+                a,
+                b,
+                PolyLine::must_new(pts),
+                rtags.clone(),
+                &MapConfig::default(),
+            ));
+        }
+
+        // Also add a 40m light-rail boarding platform to verify windscreens + fare kiosks/screens
+        let p0 = net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(10.0, 5.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let p1 = net.insert_intersection(
+            Vec::new(),
+            Pt2D::new(50.0, 5.0),
+            IntersectionKind::Terminus,
+            IntersectionControl::Uncontrolled,
+        );
+        let mut ptags = Tags::empty();
+        ptags.insert("railway", "platform");
+        ptags.insert("light_rail", "yes");
+        let pid = net.next_road_id();
+        net.insert_road(Road::new(
+            pid,
+            Vec::new(),
+            p0,
+            p1,
+            PolyLine::must_new(vec![Pt2D::new(10.0, 5.0), Pt2D::new(50.0, 5.0)]),
+            ptags,
+            &MapConfig::default(),
+        ));
+
+        let feats_3d = net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        let types_3d: Vec<_> = feats_3d
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        for expected in [
+            "rail signal base",
+            "rail signal post",
+            "rail signal head",
+            "rail signal green",
+            "rail signal aspect",
+            "rail platform windscreen",
+            "rail platform kiosk",
+            "rail platform screen",
+        ] {
+            assert!(
+                types_3d.contains(&expected),
+                "CloseUp3D should emit {expected}, got: {types_3d:?}"
+            );
+        }
+
+        // High LOD must NOT emit CloseUp3D-only signals, windscreens, or kiosks
+        let feats_high = net
+            .railway_features(&Filter::All, &RailwayRenderOptions::for_lod(RailwayLod::High))
+            .unwrap();
+        let types_high: Vec<_> = feats_high
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(!types_high.contains(&"rail signal green"));
+        assert!(!types_high.contains(&"rail platform windscreen"));
+        assert!(!types_high.contains(&"rail platform kiosk"));
     }
 }
