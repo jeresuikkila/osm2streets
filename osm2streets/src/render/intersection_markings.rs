@@ -489,12 +489,14 @@ fn seam_lines(
         roads[0].dst_i == i,
         true,
         streets.config.driving_side,
+        style,
     );
     let b = boundary_ends(
         roads[1],
         roads[1].dst_i == i,
         false,
         streets.config.driving_side,
+        style,
     );
     let mut out = Vec::new();
     for (key, kind, pa) in &a {
@@ -505,10 +507,10 @@ fn seam_lines(
         if d < Distance::meters(0.1) || d > Distance::meters(25.0) {
             continue;
         }
-        let line_style = if *kind == "center line" {
-            &style.centre_line
-        } else {
-            &style.lane_separator
+        let line_style = match *kind {
+            "center line" => &style.centre_line,
+            "bus lane line" => &style.bus_lane_line,
+            _ => &style.lane_separator,
         };
         if let Ok(line) = PolyLine::new(vec![*pa, *pb]) {
             out.extend(
@@ -548,6 +550,7 @@ fn boundary_ends(
     at_end: bool,
     incoming: bool,
     driving_side: DrivingSide,
+    style: &MarkingStyle,
 ) -> Vec<(LineKey, &'static str, geom::Pt2D)> {
     let centers = road.get_lane_center_lines();
     let lanes = &road.lane_specs_ltr;
@@ -556,8 +559,8 @@ fn boundary_ends(
     for (k, pair) in lanes.windows(2).enumerate() {
         let kind = if pair[0].dir != pair[1].dir {
             "center line"
-        } else if pair[0].lt == LaneType::Driving && pair[1].lt == LaneType::Driving {
-            "lane separator"
+        } else if let Some((kind, _)) = style.between(pair[0].lt, pair[1].lt) {
+            kind
         } else {
             continue;
         };

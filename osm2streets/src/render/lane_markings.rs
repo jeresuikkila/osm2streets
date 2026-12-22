@@ -15,6 +15,9 @@ pub struct MarkingStyle {
     pub centre_line: LineStyle,
     /// Between driving lanes of the same direction.
     pub lane_separator: LineStyle,
+    /// Between a bus lane and a driving lane of the same direction (two bus lanes side by side have a lane
+    /// separator between them where this is drawn).
+    pub bus_lane_line: LineStyle,
     pub arrows: ArrowStyle,
     pub stop_line_width: f64,
 }
@@ -84,6 +87,13 @@ impl Default for MarkingStyle {
                 gap: 1.5,
                 spacing: 0.2,
             },
+            bus_lane_line: LineStyle {
+                pattern: LinePattern::None,
+                width: 0.2,
+                dash: 1.0,
+                gap: 1.5,
+                spacing: 0.2,
+            },
             arrows: ArrowStyle {
                 placement: ArrowPlacement::Interval,
                 interval: 20.0,
@@ -95,6 +105,24 @@ impl Default for MarkingStyle {
                 head_length: 0.0,
             },
             stop_line_width: 0.5,
+        }
+    }
+}
+
+impl MarkingStyle {
+    /// The line between two lanes of the same direction, and its marking type.
+    pub(crate) fn between(&self, a: LaneType, b: LaneType) -> Option<(&'static str, &LineStyle)> {
+        match (a, b) {
+            (LaneType::Driving, LaneType::Driving) => {
+                Some(("lane separator", &self.lane_separator))
+            }
+            (LaneType::Bus, LaneType::Bus) if self.bus_lane_line.pattern != LinePattern::None => {
+                Some(("lane separator", &self.lane_separator))
+            }
+            (LaneType::Bus, LaneType::Driving) | (LaneType::Driving, LaneType::Bus) => {
+                Some(("bus lane line", &self.bus_lane_line))
+            }
+            _ => None,
         }
     }
 }
@@ -191,12 +219,12 @@ impl StreetNetwork {
                     continue;
                 }
 
-                // Generate a "lane separator" between driving lanes only
-                if pair[0].lt == LaneType::Driving && pair[1].lt == LaneType::Driving {
+                // Generate a "lane separator" between driving lanes, and a "bus lane line" along a bus lane
+                if let Some((kind, line)) = style.between(pair[0].lt, pair[1].lt) {
                     let between = lane_centers[idx].shift_right(pair[0].width / 2.0)?;
-                    for poly in style.lane_separator.draw(&between)? {
+                    for poly in line.draw(&between)? {
                         let mut f = Feature::from(poly.to_geojson(gps_bounds));
-                        f.set_property("type", "lane separator");
+                        f.set_property("type", kind);
                         f.set_property("layer", road.layer);
                         features.push(f);
                     }
