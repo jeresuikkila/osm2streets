@@ -2483,8 +2483,12 @@ fn render_railway_intersection(
         "funicular cable",
         opts.batch_multi_polygons,
     );
-    if opts.draw_crossing_posts && has_driveable_road && !primary_info.embedded {
-        super::railways_3d::append_crossing_posts(&arms, gps, opts, out);
+    if opts.draw_crossing_posts && !primary_info.embedded {
+        if has_driveable_road {
+            super::railways_3d::append_crossing_posts(&arms, gps, opts, out);
+        } else if has_non_rail && opts.lod == RailwayLod::CloseUp3D {
+            super::railways_3d::append_pedestrian_crossing_bollards(&arms, gps, opts, out);
+        }
     }
     push_flat_polygons(
         out,
@@ -4091,5 +4095,122 @@ mod tests {
             let gj_full = net.to_railways_geojson(&explicit_all, &opts).unwrap();
             assert_eq!(gj_fast, gj_full);
         }
+    }
+
+    #[test]
+    fn test_crossing_gate_booms_and_pedestrian_bollards() {
+        let build_crossing = |cross_highway: &str| -> StreetNetwork {
+            let mut net = StreetNetwork::blank();
+            net.gps_bounds = GPSBounds::from(vec![
+                geom::LonLat::new(-122.34, 47.60),
+                geom::LonLat::new(-122.32, 47.62),
+            ]);
+            let ic = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(30.0, 30.0),
+                IntersectionKind::Intersection,
+                IntersectionControl::Uncontrolled,
+            );
+            let iw = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(0.0, 30.0),
+                IntersectionKind::Terminus,
+                IntersectionControl::Uncontrolled,
+            );
+            let ie = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(60.0, 30.0),
+                IntersectionKind::Terminus,
+                IntersectionControl::Uncontrolled,
+            );
+            let in_ = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(30.0, 0.0),
+                IntersectionKind::Terminus,
+                IntersectionControl::Uncontrolled,
+            );
+            let is_ = net.insert_intersection(
+                Vec::new(),
+                Pt2D::new(30.0, 60.0),
+                IntersectionKind::Terminus,
+                IntersectionControl::Uncontrolled,
+            );
+            let mut rtags = Tags::empty();
+            rtags.insert("railway", "light_rail");
+            for (a, b, pts) in [
+                (iw, ic, vec![Pt2D::new(0.0, 30.0), Pt2D::new(26.0, 30.0)]),
+                (ic, ie, vec![Pt2D::new(34.0, 30.0), Pt2D::new(60.0, 30.0)]),
+            ] {
+                let rid = net.next_road_id();
+                net.insert_road(Road::new(
+                    rid,
+                    Vec::new(),
+                    a,
+                    b,
+                    PolyLine::must_new(pts),
+                    rtags.clone(),
+                    &MapConfig::default(),
+                ));
+            }
+            let mut ctags = Tags::empty();
+            ctags.insert("highway", cross_highway);
+            if cross_highway == "primary" {
+                ctags.insert("lanes", "2");
+            }
+            for (a, b, pts) in [
+                (in_, ic, vec![Pt2D::new(30.0, 0.0), Pt2D::new(30.0, 26.0)]),
+                (ic, is_, vec![Pt2D::new(30.0, 34.0), Pt2D::new(30.0, 60.0)]),
+            ] {
+                let rid = net.next_road_id();
+                net.insert_road(Road::new(
+                    rid,
+                    Vec::new(),
+                    a,
+                    b,
+                    PolyLine::must_new(pts),
+                    ctags.clone(),
+                    &MapConfig::default(),
+                ));
+            }
+            net
+        };
+
+        // 1. Vehicular crossing at CloseUp3D emits gate housing + raised red/white barrier arm
+        let veh_net = build_crossing("primary");
+        let veh_feats = veh_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        let veh_types: Vec<_> = veh_feats
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(veh_types.contains(&"rail crossing gate box"));
+        assert!(veh_types.contains(&"rail crossing barrier"));
+        assert!(veh_types.contains(&"rail crossing barrier stripe"));
+        assert!(!veh_types.contains(&"rail crossing bollard"));
+
+        // 2. Pedestrian crossing at CloseUp3D emits safety bollards, yellow reflector caps, and
+        // approach guardrails (and no vehicular signal masts or barrier arms).
+        let ped_net = build_crossing("footway");
+        let ped_feats = ped_net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        let ped_types: Vec<_> = ped_feats
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(ped_types.contains(&"rail crossing tactile"));
+        assert!(ped_types.contains(&"rail crossing bollard"));
+        assert!(ped_types.contains(&"rail crossing bollard cap"));
+        assert!(ped_types.contains(&"rail crossing guardrail"));
+        assert!(!ped_types.contains(&"rail crossing barrier"));
+
+        // Disabling draw_crossing_posts cleanly suppresses pedestrian bollards & guardrails too
+        let mut no_posts = RailwayRenderOptions::world_3d();
+        no_posts.draw_crossing_posts = false;
+        let ped_no_posts = ped_net.railway_features(&Filter::All, &no_posts).unwrap();
+        assert!(!ped_no_posts
+            .iter()
+            .any(|f| f.property("type").and_then(|v| v.as_str()) == Some("rail crossing bollard")));
     }
 }
