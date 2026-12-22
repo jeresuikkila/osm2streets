@@ -1,10 +1,10 @@
-use geojson::{Feature, Geometry, Value as GeoValue};
 use geom::{PolyLine, Pt2D};
 
 use super::railways::{
-    maybe_simplify, oriented_rect_ring, polyline_ribbon_ring, push_polygons, GpsProjector, RailArm,
-    RailwayLod, RailwayRenderOptions, RailwayStyle, RibbonSpine,
+    append_oriented_rect, maybe_simplify, polyline_ribbon_flat, GpsProjector, RailArm, RailwayLod,
+    RailwayRenderOptions, RailwayStyle, RibbonSpine,
 };
+use super::railways_geojson::{push_flat_polygons, FlatPolygons, RailFeature};
 use crate::railway::{
     RailwayElectrification, RailwayInfo, RailwayKind, RailwayPlatformInfo, RailwayStop,
 };
@@ -23,7 +23,8 @@ pub(super) fn has_overhead_catenary(info: &RailwayInfo) -> bool {
 }
 
 /// Generates oriented sleeper rings AND optional rail tie-plate / Pandrol fastener clip rings
-/// in a single O(V + S) linear pass over polyline segments — zero trigonometry, zero earcut.
+/// into flat contiguous `FlatPolygons` in a single O(V + S) linear pass — zero per-sleeper heap
+/// allocations, zero trigonometry, zero earcut.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_sleeper_and_fastener_rings(
     track: &PolyLine,
@@ -32,8 +33,8 @@ pub(super) fn append_sleeper_and_fastener_rings(
     sleeper_width: f64,
     half_gauge: f64,
     proj: &GpsProjector,
-    out_sleepers: &mut Vec<Vec<Vec<Vec<f64>>>>,
-    mut out_fasteners: Option<&mut Vec<Vec<Vec<Vec<f64>>>>>,
+    out_sleepers: &mut FlatPolygons,
+    mut out_fasteners: Option<&mut FlatPolygons>,
 ) {
     let total_len = track.length().inner_meters();
     if total_len < sleeper_width * 1.5 || spacing <= 0.0 {
@@ -46,9 +47,9 @@ pub(super) fn append_sleeper_and_fastener_rings(
     }
 
     let est_count = ((max_dist - end_margin) / spacing).ceil().max(0.0) as usize + 1;
-    out_sleepers.reserve(est_count);
+    out_sleepers.reserve_rects(est_count);
     if let Some(ref mut fast) = out_fasteners {
-        fast.reserve(est_count * 2);
+        fast.reserve_rects(est_count * 2);
     }
 
     let hl = sleeper_length / 2.0;
@@ -97,14 +98,7 @@ pub(super) fn append_sleeper_and_fastener_rings(
                 let c1 = proj.project_xy(cx + tx - nx, cy + ty - ny);
                 let c2 = proj.project_xy(cx + tx + nx, cy + ty + ny);
                 let c3 = proj.project_xy(cx - tx + nx, cy - ty + ny);
-
-                out_sleepers.push(vec![vec![
-                    vec![c0[0], c0[1]],
-                    vec![c1[0], c1[1]],
-                    vec![c2[0], c2[1]],
-                    vec![c3[0], c3[1]],
-                    vec![c0[0], c0[1]],
-                ]]);
+                out_sleepers.push_rect(c0, c1, c2, c3);
 
                 if let Some(ref mut fast) = out_fasteners {
                     for side in [-1.0, 1.0] {
@@ -115,14 +109,7 @@ pub(super) fn append_sleeper_and_fastener_rings(
                         let p_1 = proj.project_xy(fx + ftx - fnx, fy + fty - fny);
                         let p_2 = proj.project_xy(fx + ftx + fnx, fy + fty + fny);
                         let p_3 = proj.project_xy(fx - ftx + fnx, fy - fty + fny);
-
-                        fast.push(vec![vec![
-                            vec![p_0[0], p_0[1]],
-                            vec![p_1[0], p_1[1]],
-                            vec![p_2[0], p_2[1]],
-                            vec![p_3[0], p_3[1]],
-                            vec![p_0[0], p_0[1]],
-                        ]]);
+                        fast.push_rect(p_0, p_1, p_2, p_3);
                     }
                 }
 
@@ -143,19 +130,17 @@ pub(super) fn append_tram_aprons(
     rail_w: f64,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
     let apron_w = 0.24;
     let apron_off = half_gauge + rail_w * 0.5 + apron_w * 0.5 + 0.04;
-    let mut apron_polys = Vec::new();
+    let mut apron_polys = FlatPolygons::new();
     for spine in track_spines.iter().flatten() {
         for side in [-1.0, 1.0] {
-            if let Some(ring) = spine.offset_ring(side * apron_off, apron_w, proj) {
-                apron_polys.push(vec![ring]);
-            }
+            spine.append_offset_ring(side * apron_off, apron_w, proj, &mut apron_polys);
         }
     }
-    push_polygons(out, apron_polys, "tram apron", opts.batch_multi_polygons);
+    push_flat_polygons(out, apron_polys, "tram apron", opts.batch_multi_polygons);
 }
 
 /// Appends concrete edging curbs flanking grassy tram / light-rail track beds (`surface=grass`).
@@ -164,17 +149,15 @@ pub(super) fn append_grass_borders(
     bed_width: f64,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
     let border_w = 0.16;
     let border_off = bed_width / 2.0 + border_w * 0.5;
-    let mut border_polys = Vec::new();
+    let mut border_polys = FlatPolygons::new();
     for side in [-1.0, 1.0] {
-        if let Some(ring) = center_spine.offset_ring(side * border_off, border_w, proj) {
-            border_polys.push(vec![ring]);
-        }
+        center_spine.append_offset_ring(side * border_off, border_w, proj, &mut border_polys);
     }
-    push_polygons(
+    push_flat_polygons(
         out,
         border_polys,
         "rail grass border",
@@ -190,17 +173,15 @@ pub(super) fn append_bridge_parapets(
     bed_width: f64,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
     let parapet_w = 0.30;
     let parapet_off = bed_width / 2.0 + parapet_w * 0.45;
-    let mut parapet_polys = Vec::new();
+    let mut parapet_polys = FlatPolygons::new();
     for side in [-1.0, 1.0] {
-        if let Some(ring) = center_spine.offset_ring(side * parapet_off, parapet_w, proj) {
-            parapet_polys.push(vec![ring]);
-        }
+        center_spine.append_offset_ring(side * parapet_off, parapet_w, proj, &mut parapet_polys);
     }
-    push_polygons(
+    push_flat_polygons(
         out,
         parapet_polys,
         "rail bridge parapet",
@@ -220,7 +201,7 @@ pub(super) fn append_bridge_parapets(
     let first_d = (pilaster_spacing * 0.35).min(total_len * 0.5);
     let max_d = (total_len - 2.0).max(first_d + 0.1);
     let pilaster_off = parapet_off + 0.08;
-    let mut pilaster_polys = Vec::new();
+    let mut pilaster_polys = FlatPolygons::new();
     let mut dist_so_far = 0.0;
     let mut next_d = first_d;
 
@@ -244,8 +225,11 @@ pub(super) fn append_bridge_parapets(
                 let cx = p0.x() + ux * along;
                 let cy = p0.y() + uy * along;
                 for side in [-1.0, 1.0] {
-                    let pt = Pt2D::new(cx + nx * (side * pilaster_off), cy + ny * (side * pilaster_off));
-                    pilaster_polys.push(vec![oriented_rect_ring(pt, ux, uy, 0.46, 0.44, proj)]);
+                    let pt = Pt2D::new(
+                        cx + nx * (side * pilaster_off),
+                        cy + ny * (side * pilaster_off),
+                    );
+                    append_oriented_rect(pt, ux, uy, 0.46, 0.44, proj, &mut pilaster_polys);
                 }
                 next_d += pilaster_spacing;
             }
@@ -255,7 +239,7 @@ pub(super) fn append_bridge_parapets(
             break;
         }
     }
-    push_polygons(
+    push_flat_polygons(
         out,
         pilaster_polys,
         "rail bridge pilaster",
@@ -272,16 +256,14 @@ pub(super) fn append_catenary_features(
     info: &RailwayInfo,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
     // 1. Overhead contact wire centered above each track (drawn for both streetcars and open rail).
-    let mut wire_polys = Vec::new();
+    let mut wire_polys = FlatPolygons::new();
     for spine in track_spines.iter().flatten() {
-        if let Some(ring) = spine.centered_ring(0.055, proj) {
-            wire_polys.push(vec![ring]);
-        }
+        spine.append_centered_ring(0.055, proj, &mut wire_polys);
     }
-    push_polygons(out, wire_polys, "catenary wire", opts.batch_multi_polygons);
+    push_flat_polygons(out, wire_polys, "catenary wire", opts.batch_multi_polygons);
 
     // 2. Trackside masts + cantilever cross-arms only on dedicated right-of-way (not embedded
     // streetcars where poles would land in adjacent car lanes).
@@ -307,8 +289,8 @@ pub(super) fn append_catenary_features(
     let arm_len = mast_offset + far_reach + 0.12;
     let arm_center_offset = (mast_offset - far_reach) * 0.5;
 
-    let mut mast_polys = Vec::new();
-    let mut arm_polys = Vec::new();
+    let mut mast_polys = FlatPolygons::new();
+    let mut arm_polys = FlatPolygons::new();
 
     let mut dist_so_far = 0.0;
     let mut next_mast = first_mast;
@@ -326,7 +308,6 @@ pub(super) fn append_catenary_features(
             let inv_len = 1.0 / seg_len;
             let ux = dx * inv_len;
             let uy = dy * inv_len;
-            // Right-hand side normal in screen/map coordinates: (-uy, ux)
             let nx = -uy;
             let ny = ux;
 
@@ -336,14 +317,10 @@ pub(super) fn append_catenary_features(
                 let cy = p0.y() + uy * along;
 
                 let mast_pt = Pt2D::new(cx + nx * mast_offset, cy + ny * mast_offset);
-                mast_polys.push(vec![oriented_rect_ring(
-                    mast_pt, ux, uy, 0.28, 0.28, proj,
-                )]);
+                append_oriented_rect(mast_pt, ux, uy, 0.28, 0.28, proj, &mut mast_polys);
 
                 let arm_pt = Pt2D::new(cx + nx * arm_center_offset, cy + ny * arm_center_offset);
-                arm_polys.push(vec![oriented_rect_ring(
-                    arm_pt, ux, uy, arm_len, 0.14, proj,
-                )]);
+                append_oriented_rect(arm_pt, ux, uy, arm_len, 0.14, proj, &mut arm_polys);
 
                 next_mast += mast_spacing;
             }
@@ -354,8 +331,8 @@ pub(super) fn append_catenary_features(
         }
     }
 
-    push_polygons(out, mast_polys, "catenary mast", opts.batch_multi_polygons);
-    push_polygons(out, arm_polys, "catenary arm", opts.batch_multi_polygons);
+    push_flat_polygons(out, mast_polys, "catenary mast", opts.batch_multi_polygons);
+    push_flat_polygons(out, arm_polys, "catenary arm", opts.batch_multi_polygons);
 }
 
 /// Appends terminus buffer stops with red impact crossbeam plus, at `High`/`CloseUp3D`,
@@ -364,7 +341,7 @@ pub(super) fn append_buffer_stops(
     arm: &RailArm<'_>,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
     let half_gauge = arm.info.gauge_meters * 0.5;
     let stop_len = arm.info.gauge_meters + 0.45;
@@ -376,33 +353,28 @@ pub(super) fn append_buffer_stops(
     let detailed_frame = matches!(opts.lod, RailwayLod::High | RailwayLod::CloseUp3D);
     let detailed_pads = opts.lod == RailwayLod::CloseUp3D;
 
-    let mut frame_polys = Vec::new();
-    let mut stop_polys = Vec::new();
-    let mut pad_polys = Vec::new();
+    let mut frame_polys = FlatPolygons::new();
+    let mut stop_polys = FlatPolygons::new();
+    let mut pad_polys = FlatPolygons::new();
 
     for &(pt, (ux, uy)) in &arm.tracks {
         let nx = -uy;
         let ny = ux;
-        // `u` points INTO the terminus intersection; place beam slightly into the terminus pad.
         let beam_pt = Pt2D::new(pt.x() + ux * 0.28, pt.y() + uy * 0.28);
-        stop_polys.push(vec![oriented_rect_ring(
-            beam_pt, ux, uy, stop_len, stop_thick, proj,
-        )]);
+        append_oriented_rect(beam_pt, ux, uy, stop_len, stop_thick, proj, &mut stop_polys);
 
         if detailed_frame {
-            // Twin steel A-frame bracing struts extending behind the impact beam along both rails.
             let brace_center = Pt2D::new(pt.x() + ux * 0.92, pt.y() + uy * 0.92);
             for side in [-1.0, 1.0] {
                 let leg_pt = Pt2D::new(
                     brace_center.x() + nx * (side * half_gauge),
                     brace_center.y() + ny * (side * half_gauge),
                 );
-                frame_polys.push(vec![oriented_rect_ring(leg_pt, ux, uy, 0.18, 1.12, proj)]);
+                append_oriented_rect(leg_pt, ux, uy, 0.18, 1.12, proj, &mut frame_polys);
             }
         }
 
         if detailed_pads {
-            // Twin forward-facing impact buffer pads protruding slightly toward oncoming trains.
             let pad_center = Pt2D::new(pt.x() + ux * 0.04, pt.y() + uy * 0.04);
             let pad_off = half_gauge * 0.64;
             for side in [-1.0, 1.0] {
@@ -410,24 +382,24 @@ pub(super) fn append_buffer_stops(
                     pad_center.x() + nx * (side * pad_off),
                     pad_center.y() + ny * (side * pad_off),
                 );
-                pad_polys.push(vec![oriented_rect_ring(p, ux, uy, 0.30, 0.22, proj)]);
+                append_oriented_rect(p, ux, uy, 0.30, 0.22, proj, &mut pad_polys);
             }
         }
     }
 
-    push_polygons(
+    push_flat_polygons(
         out,
         frame_polys,
         "rail buffer frame",
         opts.batch_multi_polygons,
     );
-    push_polygons(
+    push_flat_polygons(
         out,
         stop_polys,
         "rail buffer stop",
         opts.batch_multi_polygons,
     );
-    push_polygons(out, pad_polys, "rail buffer pad", opts.batch_multi_polygons);
+    push_flat_polygons(out, pad_polys, "rail buffer pad", opts.batch_multi_polygons);
 }
 
 /// Appends check/guard rails, a tapered manganese-steel frog nose casting, and a trackside
@@ -438,10 +410,10 @@ pub(super) fn append_switch_details(
     half_gauge: f64,
     rail_w: f64,
     proj: &GpsProjector,
-    guard_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
-    frog_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
-    switch_box_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
-    switch_rod_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
+    guard_polys: &mut FlatPolygons,
+    frog_polys: &mut FlatPolygons,
+    switch_box_polys: &mut FlatPolygons,
+    switch_rod_polys: &mut FlatPolygons,
 ) {
     let guard_w = (rail_w * 0.70).clamp(0.055, 0.085);
     let guard_off = (half_gauge - rail_w * 0.5 - 0.07).max(0.15);
@@ -451,27 +423,22 @@ pub(super) fn append_switch_details(
         if len < 3.0 {
             continue;
         }
-        // Extract the central 48% sub-polyline where wheel flanges are guided past the frog.
         let d_start = len * 0.26;
         let d_end = len * 0.74;
         if let Some(sub) = extract_sub_polyline(curve, d_start, d_end) {
             if let Some(spine) = RibbonSpine::from_polyline(&sub) {
                 for side in [-1.0, 1.0] {
-                    if let Some(ring) = spine.offset_ring(side * guard_off, guard_w, proj) {
-                        guard_polys.push(vec![ring]);
-                    }
+                    spine.append_offset_ring(side * guard_off, guard_w, proj, guard_polys);
                 }
             }
         }
     }
 
-    // Place a tapered manganese-steel frog nose casting + trackside point machine & throw rod
-    // for diverging switch pairs.
     if curves.len() >= 2 {
         let c0 = &curves[0];
         let c1 = &curves[1];
         if let Some((frog_pt, ux, uy)) = estimate_frog_nose(c0, c1, half_gauge) {
-            frog_polys.push(vec![tapered_frog_ring(frog_pt, ux, uy, proj)]);
+            append_tapered_frog(frog_pt, ux, uy, proj, frog_polys);
         }
         if let Some((blade_pt, ux, uy, box_side)) = estimate_switch_point_machine(c0, c1) {
             let nx = -uy;
@@ -481,19 +448,15 @@ pub(super) fn append_switch_details(
                 blade_pt.x() + nx * (box_side * box_off),
                 blade_pt.y() + ny * (box_side * box_off),
             );
-            // Dark-steel point machine motor casing trackside next to the switch points.
-            switch_box_polys.push(vec![oriented_rect_ring(box_pt, ux, uy, 0.54, 0.86, proj)]);
+            append_oriented_rect(box_pt, ux, uy, 0.54, 0.86, proj, switch_box_polys);
 
-            // Steel throw rod spanning from the point machine box across to the switch rails.
             let rod_len = box_off + half_gauge * 0.7;
             let rod_center_off = box_side * (box_off * 0.5 - half_gauge * 0.15);
             let rod_pt = Pt2D::new(
                 blade_pt.x() + nx * rod_center_off,
                 blade_pt.y() + ny * rod_center_off,
             );
-            switch_rod_polys.push(vec![oriented_rect_ring(
-                rod_pt, ux, uy, rod_len, 0.11, proj,
-            )]);
+            append_oriented_rect(rod_pt, ux, uy, rod_len, 0.11, proj, switch_rod_polys);
         }
     }
 }
@@ -503,8 +466,8 @@ pub(super) fn append_switch_details(
 pub(super) fn append_tunnel_portals(
     arms: &[RailArm<'_>],
     proj: &GpsProjector,
-    pier_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
-    lintel_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
+    pier_polys: &mut FlatPolygons,
+    lintel_polys: &mut FlatPolygons,
 ) {
     let has_tunnel = arms.iter().any(|a| a.info.is_tunnel);
     let has_open = arms.iter().any(|a| !a.info.is_tunnel);
@@ -533,26 +496,23 @@ pub(super) fn append_tunnel_portals(
 
         for side in [-1.0, 1.0] {
             let pier_off = clear_half + pier_w * 0.5;
-            let pier_pt = Pt2D::new(mid.x() + nx * (side * pier_off), mid.y() + ny * (side * pier_off));
-            pier_polys.push(vec![oriented_rect_ring(
-                pier_pt,
-                ux,
-                uy,
-                pier_w,
-                portal_depth,
-                proj,
-            )]);
+            let pier_pt = Pt2D::new(
+                mid.x() + nx * (side * pier_off),
+                mid.y() + ny * (side * pier_off),
+            );
+            append_oriented_rect(pier_pt, ux, uy, pier_w, portal_depth, proj, pier_polys);
         }
 
         let lintel_span = (clear_half + pier_w) * 2.0;
-        lintel_polys.push(vec![oriented_rect_ring(
+        append_oriented_rect(
             mid,
             ux,
             uy,
             lintel_span,
             portal_depth + 0.10,
             proj,
-        )]);
+            lintel_polys,
+        );
     }
 }
 
@@ -560,7 +520,7 @@ pub(super) fn append_tunnel_portals(
 pub(super) fn append_crossing_posts(
     arms: &[RailArm<'_>],
     proj: &GpsProjector,
-    post_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
+    post_polys: &mut FlatPolygons,
 ) {
     for arm in arms {
         if arm.info.embedded || arm.info.kind == RailwayKind::Monorail {
@@ -574,7 +534,6 @@ pub(super) fn append_crossing_posts(
         let (p_right, d_right) = arm.tracks[n - 1];
         let half_clear = arm.info.gauge_meters * 0.5 + 1.15;
 
-        // Place one post on the right approach side of each entering arm (classic crossbuck layout).
         let (ux, uy) = d_right;
         let nx = -uy;
         let ny = ux;
@@ -582,11 +541,8 @@ pub(super) fn append_crossing_posts(
             p_right.x() - ux * 0.65 + nx * half_clear,
             p_right.y() - uy * 0.65 + ny * half_clear,
         );
-        post_polys.push(vec![oriented_rect_ring(
-            post_pt, ux, uy, 0.24, 0.24, proj,
-        )]);
+        append_oriented_rect(post_pt, ux, uy, 0.24, 0.24, proj, post_polys);
 
-        // If multi-track, also guard the far left approach shoulder.
         if n > 1 {
             let (lux, luy) = d_left;
             let lnx = luy;
@@ -595,28 +551,19 @@ pub(super) fn append_crossing_posts(
                 p_left.x() - lux * 0.65 + lnx * half_clear,
                 p_left.y() - luy * 0.65 + lny * half_clear,
             );
-            post_polys.push(vec![oriented_rect_ring(
-                left_pt, lux, luy, 0.24, 0.24, proj,
-            )]);
+            append_oriented_rect(left_pt, lux, luy, 0.24, 0.24, proj, post_polys);
         }
     }
 }
 
 /// Stamps physical 3D extrusion elevations (`base_height_m`, `height_m`) and PBR-friendly
 /// `material` tags onto every feature in `features`.
-///
-/// `is_flush` should be `true` for embedded streetcar tracks (`embedded=yes` or `embedded_rails=*`
-/// on highways) so aprons, grooves, and rails sit flush with the street pavement rather than
-/// rising above a ballast bed.
-pub(super) fn stamp_3d_attributes(features: &mut [Feature], is_flush: bool) {
+pub(super) fn stamp_3d_attributes(features: &mut [RailFeature], is_flush: bool) {
     for f in features {
-        let Some(rtype) = f.property("type").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let (base_h, height, material) = elevation_and_material(rtype, is_flush);
-        f.set_property("base_height_m", base_h);
-        f.set_property("height_m", height);
-        f.set_property("material", material);
+        let (base_h, height, material) = elevation_and_material(f.feature_type, is_flush);
+        f.base_height_m = Some(base_h);
+        f.height_m = Some(height);
+        f.material = Some(material);
     }
 }
 
@@ -681,7 +628,6 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "catenary arm" => (5.55, 0.14, "galvanized_steel"),
         "catenary wire" => (5.45, 0.05, "copper_wire"),
         "rail low" => (0.02, 0.08, "steel"),
-        // Cartographic / TransitMap fallback z-layers if 3D attributes are opted in
         "rail map casing" | "tram map casing" | "transit map halo" => (0.01, 0.01, "map_casing"),
         "rail map line" | "tram map line" | "transit map line" => (0.02, 0.015, "map_line"),
         "rail map dash" | "rail map tick" | "tram map tick" | "transit map highlight" => {
@@ -731,9 +677,7 @@ fn extract_sub_polyline(pl: &PolyLine, d_start: f64, d_end: f64) -> Option<PolyL
     }
 }
 
-/// Estimates the crossing nose (frog) point & orientation between two diverging switch curves
-/// by sampling along both curves (aligning directions if the two connectors run opposite ways)
-/// to find where their centerlines separate by roughly `half_gauge`.
+/// Estimates the crossing nose (frog) point & orientation between two diverging switch curves.
 fn estimate_frog_nose(c0: &PolyLine, c1: &PolyLine, half_gauge: f64) -> Option<(Pt2D, f64, f64)> {
     let l0 = c0.length().inner_meters();
     let l1 = c1.length().inner_meters();
@@ -741,11 +685,10 @@ fn estimate_frog_nose(c0: &PolyLine, c1: &PolyLine, half_gauge: f64) -> Option<(
         return None;
     }
 
-    // Align c1's sampling direction with c0 so we compare corresponding stations and never sum
-    // opposing tangent vectors (which would rotate the frog 90 degrees across the rails).
     let (s0, e0) = (c0.first_pt(), c0.last_pt());
     let (s1, e1) = (c1.first_pt(), c1.last_pt());
-    let same_dir = (e0.x() - s0.x()) * (e1.x() - s1.x()) + (e0.y() - s0.y()) * (e1.y() - s1.y()) >= 0.0;
+    let same_dir =
+        (e0.x() - s0.x()) * (e1.x() - s1.x()) + (e0.y() - s0.y()) * (e1.y() - s1.y()) >= 0.0;
 
     let samples = 10;
     let target_sep = half_gauge * 0.95;
@@ -777,8 +720,14 @@ fn estimate_frog_nose(c0: &PolyLine, c1: &PolyLine, half_gauge: f64) -> Option<(
     best.map(|(_, pt, ux, uy)| (pt, ux, uy))
 }
 
-/// Builds a sleek tapered manganese-steel V-nose frog polygon oriented along `(ux, uy)`.
-fn tapered_frog_ring(center: Pt2D, ux: f64, uy: f64, proj: &GpsProjector) -> Vec<Vec<f64>> {
+/// Appends a sleek tapered manganese-steel V-nose frog polygon oriented along `(ux, uy)`.
+fn append_tapered_frog(
+    center: Pt2D,
+    ux: f64,
+    uy: f64,
+    proj: &GpsProjector,
+    out: &mut FlatPolygons,
+) {
     let half_len = 0.68;
     let tip_hw = 0.055;
     let heel_hw = 0.17;
@@ -787,11 +736,11 @@ fn tapered_frog_ring(center: Pt2D, ux: f64, uy: f64, proj: &GpsProjector) -> Vec
     let cx = center.x();
     let cy = center.y();
 
-    let p0 = proj.project_vec(cx - ux * half_len - nx * tip_hw, cy - uy * half_len - ny * tip_hw);
-    let p1 = proj.project_vec(cx + ux * half_len - nx * heel_hw, cy + uy * half_len - ny * heel_hw);
-    let p2 = proj.project_vec(cx + ux * half_len + nx * heel_hw, cy + uy * half_len + ny * heel_hw);
-    let p3 = proj.project_vec(cx - ux * half_len + nx * tip_hw, cy - uy * half_len + ny * tip_hw);
-    vec![p0.clone(), p1, p2, p3, p0]
+    let c0 = proj.project_xy(cx - ux * half_len - nx * tip_hw, cy - uy * half_len - ny * tip_hw);
+    let c1 = proj.project_xy(cx + ux * half_len - nx * heel_hw, cy + uy * half_len - ny * heel_hw);
+    let c2 = proj.project_xy(cx + ux * half_len + nx * heel_hw, cy + uy * half_len + ny * heel_hw);
+    let c3 = proj.project_xy(cx - ux * half_len + nx * tip_hw, cy - uy * half_len + ny * tip_hw);
+    out.push_rect(c0, c1, c2, c3);
 }
 
 /// Estimates the switch-blade toe position, track direction, and safe outer side (`-1.0` or `1.0`)
@@ -818,11 +767,9 @@ fn estimate_switch_point_machine(c0: &PolyLine, c1: &PolyLine) -> Option<(Pt2D, 
         e0.dist_to(s1).inner_meters()
     };
 
-    // Place the point machine ~18% from the converging toe end (where switch blades sit).
     let toe_frac = if d_start <= d_end { 0.18 } else { 0.82 };
     let (blade_pt, (ux, uy)) = sample_point_and_dir(c0, l0 * toe_frac)?;
 
-    // Determine which side c1 diverges toward at mid-switch, and put the box on the opposite side.
     let mid0 = sample_point_and_dir(c0, l0 * 0.5)?.0;
     let mid1 = sample_point_and_dir(c1, l1 * 0.5)?.0;
     let nx = -uy;
@@ -862,7 +809,7 @@ pub(super) fn render_platform_intersection(
     intersection: &Intersection,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
     if !opts.draw_platforms_and_stops || intersection.kind == IntersectionKind::MapEdge {
         return;
@@ -895,27 +842,31 @@ pub(super) fn render_platform_intersection(
     if pts.len() < 4 {
         return;
     }
-    let ring: Vec<Vec<f64>> = pts.iter().map(|p| proj.project_vec(p.x(), p.y())).collect();
-    let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
-    if opts.style != RailwayStyle::Realistic {
-        f.set_property("type", "rail map platform");
-        f.set_property("style", opts.style.as_str());
+    let coords: Vec<[f64; 2]> = pts.iter().map(|p| proj.project_xy(p.x(), p.y())).collect();
+    let Some(polys) = FlatPolygons::from_single_ring(coords) else {
+        return;
+    };
+    let mut f = if opts.style != RailwayStyle::Realistic {
+        let mut rf = RailFeature::new("rail map platform", polys);
+        rf.style = Some(opts.style.as_str());
+        rf
     } else {
         let plat_h = match plat.kind {
             RailwayKind::Rail | RailwayKind::Subway | RailwayKind::Preserved => 0.85,
             _ => 0.36,
         };
-        f.set_property("type", "rail platform ramp");
+        let mut rf = RailFeature::new("rail platform ramp", polys);
         if opts.emit_3d_attributes {
-            f.set_property("base_height_m", 0.0);
-            f.set_property("height_m", plat_h * 0.55);
-            f.set_property("material", "platform_concrete");
+            rf.base_height_m = Some(0.0);
+            rf.height_m = Some(plat_h * 0.55);
+            rf.material = Some("platform_concrete");
         }
-    }
-    f.set_property("railway_kind", plat.kind.as_str());
-    f.set_property("intersection", intersection.id.0);
-    f.set_property("layer", layer);
-    f.set_property("lod", opts.lod.as_str());
+        rf
+    };
+    f.railway_kind = plat.kind.as_str();
+    f.intersection_id = Some(intersection.id.0);
+    f.layer = Some(layer);
+    f.lod = opts.lod.as_str();
     out.push(f);
 }
 
@@ -925,7 +876,7 @@ pub(super) fn render_railway_platform(
     plat: &RailwayPlatformInfo,
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
     let center = maybe_simplify(&road.center_line, opts.simplify_tolerance_meters);
     let total_len = center.length().inner_meters();
@@ -944,39 +895,32 @@ pub(super) fn render_railway_platform(
     };
 
     if opts.style != RailwayStyle::Realistic {
-        // Map style: crisp understated station platform pill bar along the platform centerline.
         let map_w = plat_w.clamp(2.2, 3.2);
-        if let Some(ring) = center_spine.centered_ring(map_w, proj) {
-            let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
-            f.set_property("type", "rail map platform");
-            f.set_property("style", opts.style.as_str());
+        if let Some(polys) = center_spine.centered_flat(map_w, proj) {
+            let mut f = RailFeature::new("rail map platform", polys);
+            f.style = Some(opts.style.as_str());
             out.push(f);
         }
     } else {
-        // 1. Concrete boarding platform deck.
-        if let Some(ring) = center_spine.centered_ring(plat_w, proj) {
-            let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
-            f.set_property("type", "rail platform");
+        if let Some(polys) = center_spine.centered_flat(plat_w, proj) {
+            let mut f = RailFeature::new("rail platform", polys);
             if opts.emit_3d_attributes {
-                f.set_property("base_height_m", 0.0);
-                f.set_property("height_m", plat_h);
-                f.set_property("material", "platform_concrete");
+                f.base_height_m = Some(0.0);
+                f.height_m = Some(plat_h);
+                f.material = Some("platform_concrete");
             }
             out.push(f);
         }
 
-        // 2. Safety-yellow tactile boarding strips along both platform edges (Medium/High/CloseUp3D).
         if opts.lod != RailwayLod::Low {
             let tactile_w = 0.26;
             let tactile_off = (plat_w * 0.5 - tactile_w * 0.5 - 0.06).max(0.3);
-            let mut tactile_polys = Vec::new();
+            let mut tactile_polys = FlatPolygons::new();
             for side in [-1.0, 1.0] {
-                if let Some(ring) = center_spine.offset_ring(side * tactile_off, tactile_w, proj) {
-                    tactile_polys.push(vec![ring]);
-                }
+                center_spine.append_offset_ring(side * tactile_off, tactile_w, proj, &mut tactile_polys);
             }
             let t_start = out.len();
-            push_polygons(
+            push_flat_polygons(
                 out,
                 tactile_polys,
                 "rail platform tactile",
@@ -984,22 +928,20 @@ pub(super) fn render_railway_platform(
             );
             if opts.emit_3d_attributes {
                 for f in &mut out[t_start..] {
-                    f.set_property("base_height_m", plat_h);
-                    f.set_property("height_m", 0.018);
-                    f.set_property("material", "tactile_yellow");
+                    f.base_height_m = Some(plat_h);
+                    f.height_m = Some(0.018);
+                    f.material = Some("tactile_yellow");
                 }
             }
         }
 
-        // 3. At CloseUp3D, add sleek steel shelter pillars + overhead boarding canopy along the
-        // central 48% of the platform.
         if opts.lod == RailwayLod::CloseUp3D && total_len >= 8.0 {
             let d_start = total_len * 0.26;
             let d_end = total_len * 0.74;
             if let Some(canopy_pl) = extract_sub_polyline(&center, d_start, d_end) {
                 let canopy_len = canopy_pl.length().inner_meters();
                 let pillar_h = 2.55;
-                let mut pillar_polys = Vec::new();
+                let mut pillar_polys = FlatPolygons::new();
                 let n_pillars = ((canopy_len / 7.5).round() as usize).clamp(2, 6);
                 for idx in 0..n_pillars {
                     let frac = if n_pillars == 1 {
@@ -1009,11 +951,11 @@ pub(super) fn render_railway_platform(
                     };
                     if let Some((pt, (ux, uy))) = sample_point_and_dir(&canopy_pl, canopy_len * frac)
                     {
-                        pillar_polys.push(vec![oriented_rect_ring(pt, ux, uy, 0.20, 0.20, proj)]);
+                        append_oriented_rect(pt, ux, uy, 0.20, 0.20, proj, &mut pillar_polys);
                     }
                 }
                 let p_start = out.len();
-                push_polygons(
+                push_flat_polygons(
                     out,
                     pillar_polys,
                     "rail platform pillar",
@@ -1021,20 +963,19 @@ pub(super) fn render_railway_platform(
                 );
                 if opts.emit_3d_attributes {
                     for f in &mut out[p_start..] {
-                        f.set_property("base_height_m", plat_h);
-                        f.set_property("height_m", pillar_h);
-                        f.set_property("material", "galvanized_steel");
+                        f.base_height_m = Some(plat_h);
+                        f.height_m = Some(pillar_h);
+                        f.material = Some("galvanized_steel");
                     }
                 }
 
                 let canopy_w = (plat_w - 0.35).max(1.8);
-                if let Some(ring) = polyline_ribbon_ring(&canopy_pl, canopy_w, proj) {
-                    let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![ring])));
-                    f.set_property("type", "rail platform canopy");
+                if let Some(polys) = polyline_ribbon_flat(&canopy_pl, canopy_w, proj) {
+                    let mut f = RailFeature::new("rail platform canopy", polys);
                     if opts.emit_3d_attributes {
-                        f.set_property("base_height_m", plat_h + pillar_h);
-                        f.set_property("height_m", 0.14);
-                        f.set_property("material", "shelter_canopy");
+                        f.base_height_m = Some(plat_h + pillar_h);
+                        f.height_m = Some(0.14);
+                        f.material = Some("shelter_canopy");
                     }
                     out.push(f);
                 }
@@ -1045,13 +986,11 @@ pub(super) fn render_railway_platform(
     let lod_str = opts.lod.as_str();
     let kind_str = plat.kind.as_str();
     for f in &mut out[first_idx..] {
-        f.set_property("railway_kind", kind_str);
-        f.set_property("road", road.id.0);
-        f.set_property("layer", road.layer);
-        f.set_property("lod", lod_str);
-        if plat.tactile_paving {
-            f.set_property("tactile_paving", true);
-        }
+        f.railway_kind = kind_str;
+        f.road_id = Some(road.id.0);
+        f.layer = Some(road.layer);
+        f.lod = lod_str;
+        f.tactile_paving = plat.tactile_paving;
     }
 }
 
@@ -1075,15 +1014,15 @@ const UNIT_CIRCLE_16: [(f64, f64); 16] = [
     (0.9238795325, -0.3826834324),
 ];
 
-fn circle_ring(pt: Pt2D, radius: f64, proj: &GpsProjector) -> Vec<Vec<f64>> {
-    let mut ring = Vec::with_capacity(17);
+fn circle_flat(pt: Pt2D, radius: f64, proj: &GpsProjector) -> FlatPolygons {
+    let mut coords = Vec::with_capacity(17);
     for &(cx, cy) in &UNIT_CIRCLE_16 {
-        ring.push(proj.project_vec(pt.x() + cx * radius, pt.y() + cy * radius));
+        coords.push(proj.project_xy(pt.x() + cx * radius, pt.y() + cy * radius));
     }
-    if let Some(first) = ring.first().cloned() {
-        ring.push(first);
+    if let Some(&first) = coords.first() {
+        coords.push(first);
     }
-    ring
+    FlatPolygons::from_single_ring(coords).unwrap_or_default()
 }
 
 /// Renders OSM streetcar stops, light-rail stations, and railway halts across Map & Realistic styles.
@@ -1091,7 +1030,7 @@ pub(super) fn render_railway_stops(
     stops: &[RailwayStop],
     proj: &GpsProjector,
     opts: &RailwayRenderOptions,
-    out: &mut Vec<Feature>,
+    out: &mut Vec<RailFeature>,
 ) {
     let is_map_style = opts.style != RailwayStyle::Realistic;
     let lod_str = opts.lod.as_str();
@@ -1105,7 +1044,6 @@ pub(super) fn render_railway_stops(
         let first_idx = out.len();
 
         if is_map_style {
-            // Iconic circular transit stop / station bullseye marker right on the map line.
             let outer_r = if stop.is_station {
                 match opts.lod {
                     RailwayLod::Low => 3.2,
@@ -1121,45 +1059,30 @@ pub(super) fn render_railway_stops(
             };
             let inner_r = outer_r * 0.56;
 
-            let mut halo = Feature::from(Geometry::new(GeoValue::Polygon(vec![circle_ring(
-                stop.pt, outer_r, proj,
-            )])));
-            halo.set_property("type", "transit stop halo");
-            halo.set_property("style", style_str);
+            let mut halo = RailFeature::new("transit stop halo", circle_flat(stop.pt, outer_r, proj));
+            halo.style = Some(style_str);
             out.push(halo);
 
-            let mut dot = Feature::from(Geometry::new(GeoValue::Polygon(vec![circle_ring(
-                stop.pt, inner_r, proj,
-            )])));
-            dot.set_property("type", "transit stop dot");
-            dot.set_property("style", style_str);
+            let mut dot = RailFeature::new("transit stop dot", circle_flat(stop.pt, inner_r, proj));
+            dot.style = Some(style_str);
             out.push(dot);
         } else if matches!(opts.lod, RailwayLod::High | RailwayLod::CloseUp3D) {
-            // In Realistic street-level / 3D views, emit a flush low-profile boarding marker so
-            // it never spawns a vertical obstruction in the middle of the rails.
             let r = if stop.is_station { 0.85 } else { 0.55 };
-            let mut f = Feature::from(Geometry::new(GeoValue::Polygon(vec![circle_ring(
-                stop.pt, r, proj,
-            )])));
-            f.set_property("type", "rail stop marker");
+            let mut f = RailFeature::new("rail stop marker", circle_flat(stop.pt, r, proj));
             if opts.emit_3d_attributes {
-                f.set_property("base_height_m", 0.02);
-                f.set_property("height_m", 0.02);
-                f.set_property("material", "transit_sign");
+                f.base_height_m = Some(0.02);
+                f.height_m = Some(0.02);
+                f.material = Some("transit_sign");
             }
             out.push(f);
         }
 
         for f in &mut out[first_idx..] {
-            f.set_property("railway_kind", kind_str);
-            f.set_property("lod", lod_str);
-            f.set_property("is_station", stop.is_station);
-            if let Some(ref name) = stop.name {
-                f.set_property("name", name.as_str());
-            }
-            if let Some(ref r) = stop.ref_code {
-                f.set_property("ref", r.as_str());
-            }
+            f.railway_kind = kind_str;
+            f.lod = lod_str;
+            f.is_station = Some(stop.is_station);
+            f.name = stop.name.clone();
+            f.ref_code = stop.ref_code.clone();
         }
     }
 }

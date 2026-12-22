@@ -1,6 +1,5 @@
 use anyhow::Result;
-use geojson::{Feature, Value as GeoValue};
-use serde_json::Value as JsonValue;
+use geojson::{Feature, Geometry, Value as GeoValue};
 
 const POW10_U64: [u64; 10] = [
     1,
@@ -15,38 +14,250 @@ const POW10_U64: [u64; 10] = [
     1_000_000_000,
 ];
 
-/// Fast, pre-sized compact GeoJSON serializer for railway `Feature` lists.
+const DIGITS_200: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Contiguous flat storage for one or more exterior polygon rings in `[lon, lat]` GPS coordinates.
 ///
-/// Avoids `serde_json::to_string`'s repeated buffer growth, generic `Serialize` dispatch over
-/// deeply nested `Vec<Vec<Vec<Vec<f64>>>>`, and `ryu` float formatting on pre-rounded GPS
-/// coordinates. Falls back to `serde_json::to_writer` for non-polygon geometries, `precision == 0`,
-/// or exotic JSON property values so output is always strictly valid RFC 7946 GeoJSON.
-pub(super) fn serialize_features_compact(
-    features: &[Feature],
-    precision_decimals: u8,
-) -> Result<String> {
-    let mut est_verts = 0usize;
-    for f in features {
-        if let Some(ref g) = f.geometry {
-            match &g.value {
-                GeoValue::Polygon(rings) => {
-                    for r in rings {
-                        est_verts += r.len();
-                    }
-                }
-                GeoValue::MultiPolygon(polys) => {
-                    for p in polys {
-                        for r in p {
-                            est_verts += r.len();
-                        }
-                    }
-                }
-                _ => est_verts += 4,
-            }
+/// Storing all sleepers or fasteners for a road in a single `Vec<[f64; 2]>` + `Vec<u32>` eliminates
+/// ~30,000+ small per-vertex/per-ring heap allocations on dense `CloseUp3D` corridors and enables
+/// cache-linear compact GeoJSON serialization with zero pointer chasing.
+#[derive(Clone, Default)]
+pub(super) struct FlatPolygons {
+    pub(super) coords: Vec<[f64; 2]>,
+    pub(super) ring_ends: Vec<u32>,
+}
+
+impl FlatPolygons {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.ring_ends.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.ring_ends.len()
+    }
+
+    #[inline]
+    pub(super) fn reserve_rects(&mut self, count: usize) {
+        self.coords.reserve(count * 5);
+        self.ring_ends.reserve(count);
+    }
+
+    /// Appends a closed 4-corner rectangle `[c0, c1, c2, c3, c0]` with zero heap allocations.
+    #[inline]
+    pub(super) fn push_rect(&mut self, c0: [f64; 2], c1: [f64; 2], c2: [f64; 2], c3: [f64; 2]) {
+        self.coords.extend_from_slice(&[c0, c1, c2, c3, c0]);
+        self.ring_ends.push(self.coords.len() as u32);
+    }
+
+    /// Finalizes a ring whose vertices were pushed directly onto `self.coords` starting at `start`.
+    #[inline]
+    pub(super) fn finish_ring(&mut self, start: usize) {
+        if self.coords.len() >= start + 4 {
+            self.ring_ends.push(self.coords.len() as u32);
+        } else {
+            self.coords.truncate(start);
         }
     }
 
-    let capacity = 64 + features.len() * 192 + est_verts * 28;
+    /// Builds a single-polygon `FlatPolygons` from a ring already stored in `coords`.
+    #[inline]
+    pub(super) fn from_single_ring(coords: Vec<[f64; 2]>) -> Option<Self> {
+        if coords.len() < 4 {
+            return None;
+        }
+        let end = coords.len() as u32;
+        Some(Self {
+            coords,
+            ring_ends: vec![end],
+        })
+    }
+
+    #[inline]
+    pub(super) fn iter_rings(&self) -> impl Iterator<Item = &[[f64; 2]]> {
+        let mut start = 0usize;
+        self.ring_ends.iter().map(move |&end_u32| {
+            let end = end_u32 as usize;
+            let slice = &self.coords[start..end];
+            start = end;
+            slice
+        })
+    }
+
+    pub(super) fn into_geojson_geometry(self) -> Geometry {
+        if self.ring_ends.len() == 1 {
+            let ring: Vec<Vec<f64>> = self.coords.into_iter().map(|p| vec![p[0], p[1]]).collect();
+            Geometry::new(GeoValue::Polygon(vec![ring]))
+        } else {
+            let mut polys = Vec::with_capacity(self.ring_ends.len());
+            let mut start = 0usize;
+            for end_u32 in self.ring_ends {
+                let end = end_u32 as usize;
+                let mut ring = Vec::with_capacity(end - start);
+                for p in &self.coords[start..end] {
+                    ring.push(vec![p[0], p[1]]);
+                }
+                polys.push(vec![ring]);
+                start = end;
+            }
+            Geometry::new(GeoValue::MultiPolygon(polys))
+        }
+    }
+}
+
+/// Typed internal representation of a rendered railway GeoJSON feature.
+/// Avoids `serde_json::Map` (`BTreeMap`) and `geojson::Feature` allocations on the hot
+/// `to_railways_geojson` path while converting losslessly to `geojson::Feature` for `railway_features`.
+pub(super) struct RailFeature {
+    pub(super) feature_type: &'static str,
+    pub(super) polys: FlatPolygons,
+    pub(super) railway_kind: &'static str,
+    pub(super) lod: &'static str,
+    pub(super) style: Option<&'static str>,
+    pub(super) road_id: Option<usize>,
+    pub(super) intersection_id: Option<usize>,
+    pub(super) layer: Option<isize>,
+    pub(super) gauge: Option<f64>,
+    pub(super) embedded: bool,
+    pub(super) tunnel: bool,
+    pub(super) tactile_paving: bool,
+    pub(super) is_station: Option<bool>,
+    pub(super) name: Option<String>,
+    pub(super) ref_code: Option<String>,
+    pub(super) base_height_m: Option<f64>,
+    pub(super) height_m: Option<f64>,
+    pub(super) material: Option<&'static str>,
+}
+
+impl RailFeature {
+    #[inline]
+    pub(super) fn new(feature_type: &'static str, polys: FlatPolygons) -> Self {
+        Self {
+            feature_type,
+            polys,
+            railway_kind: "",
+            lod: "",
+            style: None,
+            road_id: None,
+            intersection_id: None,
+            layer: None,
+            gauge: None,
+            embedded: false,
+            tunnel: false,
+            tactile_paving: false,
+            is_station: None,
+            name: None,
+            ref_code: None,
+            base_height_m: None,
+            height_m: None,
+            material: None,
+        }
+    }
+
+    pub(super) fn into_geojson_feature(self) -> Feature {
+        let mut f = Feature::from(self.polys.into_geojson_geometry());
+        f.set_property("type", self.feature_type);
+        if !self.railway_kind.is_empty() {
+            f.set_property("railway_kind", self.railway_kind);
+        }
+        if !self.lod.is_empty() {
+            f.set_property("lod", self.lod);
+        }
+        if let Some(style) = self.style {
+            f.set_property("style", style);
+        }
+        if let Some(road_id) = self.road_id {
+            f.set_property("road", road_id);
+        }
+        if let Some(intersection_id) = self.intersection_id {
+            f.set_property("intersection", intersection_id);
+        }
+        if let Some(layer) = self.layer {
+            f.set_property("layer", layer);
+        }
+        if let Some(gauge) = self.gauge {
+            f.set_property("gauge", gauge);
+        }
+        if self.embedded {
+            f.set_property("embedded", true);
+        }
+        if self.tunnel {
+            f.set_property("tunnel", true);
+        }
+        if self.tactile_paving {
+            f.set_property("tactile_paving", true);
+        }
+        if let Some(is_station) = self.is_station {
+            f.set_property("is_station", is_station);
+        }
+        if let Some(name) = self.name {
+            f.set_property("name", name);
+        }
+        if let Some(ref_code) = self.ref_code {
+            f.set_property("ref", ref_code);
+        }
+        if let Some(base_h) = self.base_height_m {
+            f.set_property("base_height_m", base_h);
+        }
+        if let Some(h) = self.height_m {
+            f.set_property("height_m", h);
+        }
+        if let Some(mat) = self.material {
+            f.set_property("material", mat);
+        }
+        f
+    }
+}
+
+/// Pushes a `FlatPolygons` batch onto `out` as either one `MultiPolygon` `RailFeature` (when
+/// `batch_multi_polygons` is true) or individual `Polygon` `RailFeature`s.
+pub(super) fn push_flat_polygons(
+    out: &mut Vec<RailFeature>,
+    polys: FlatPolygons,
+    kind: &'static str,
+    batch_multi_polygons: bool,
+) {
+    if polys.is_empty() {
+        return;
+    }
+    if batch_multi_polygons || polys.len() == 1 {
+        out.push(RailFeature::new(kind, polys));
+    } else {
+        out.reserve(polys.len());
+        let mut start = 0usize;
+        for end_u32 in polys.ring_ends {
+            let end = end_u32 as usize;
+            let ring = polys.coords[start..end].to_vec();
+            if let Some(single) = FlatPolygons::from_single_ring(ring) {
+                out.push(RailFeature::new(kind, single));
+            }
+            start = end;
+        }
+    }
+}
+
+/// Fast, pre-sized compact GeoJSON serializer directly from flat `RailFeature` slices.
+///
+/// Streams contiguous `&[[f64; 2]]` rings and typed metadata straight into a single pre-allocated
+/// byte buffer using division-free `u32` 2-digit table formatting — zero intermediate `geojson`
+/// objects, zero `BTreeMap` allocations, zero pointer chasing.
+pub(super) fn serialize_rail_features_compact(
+    features: &[RailFeature],
+    precision_decimals: u8,
+) -> Result<String> {
+    let est_verts: usize = features.iter().map(|f| f.polys.coords.len()).sum();
+    let capacity = 64 + features.len() * 192 + est_verts * 26;
     let mut buf: Vec<u8> = Vec::with_capacity(capacity);
     buf.extend_from_slice(br#"{"type":"FeatureCollection","features":["#);
 
@@ -61,122 +272,148 @@ pub(super) fn serialize_features_compact(
             buf.push(b',');
         }
         buf.extend_from_slice(br#"{"type":"Feature","geometry":"#);
-        match feat.geometry {
-            Some(ref geom) => match &geom.value {
-                GeoValue::Polygon(rings) => {
-                    buf.extend_from_slice(br#"{"type":"Polygon","coordinates":"#);
-                    write_rings(&mut buf, rings, prec)?;
-                    buf.push(b'}');
+        if feat.polys.len() == 1 {
+            buf.extend_from_slice(br#"{"type":"Polygon","coordinates":["#);
+            write_ring_flat(&mut buf, &feat.polys.coords, prec)?;
+            buf.extend_from_slice(b"]}");
+        } else {
+            buf.extend_from_slice(br#"{"type":"MultiPolygon","coordinates":["#);
+            for (pi, ring) in feat.polys.iter_rings().enumerate() {
+                if pi > 0 {
+                    buf.push(b',');
                 }
-                GeoValue::MultiPolygon(polys) => {
-                    buf.extend_from_slice(br#"{"type":"MultiPolygon","coordinates":["#);
-                    for (pi, rings) in polys.iter().enumerate() {
-                        if pi > 0 {
-                            buf.push(b',');
-                        }
-                        write_rings(&mut buf, rings, prec)?;
-                    }
-                    buf.extend_from_slice(b"]}");
-                }
-                _ => serde_json::to_writer(&mut buf, geom)?,
-            },
-            None => buf.extend_from_slice(b"null"),
+                buf.push(b'[');
+                write_ring_flat(&mut buf, ring, prec)?;
+                buf.push(b']');
+            }
+            buf.extend_from_slice(b"]}");
         }
 
-        buf.extend_from_slice(br#","properties":"#);
-        match feat.properties {
-            Some(ref map) => {
-                buf.push(b'{');
-                for (ki, (k, v)) in map.iter().enumerate() {
-                    if ki > 0 {
-                        buf.push(b',');
-                    }
-                    write_json_str(&mut buf, k)?;
-                    buf.push(b':');
-                    write_json_value(&mut buf, v)?;
-                }
-                buf.push(b'}');
-            }
-            None => buf.extend_from_slice(b"null"),
+        buf.extend_from_slice(br#","properties":{"type":""#);
+        buf.extend_from_slice(feat.feature_type.as_bytes());
+        buf.push(b'"');
+
+        if !feat.railway_kind.is_empty() {
+            buf.extend_from_slice(br#","railway_kind":""#);
+            buf.extend_from_slice(feat.railway_kind.as_bytes());
+            buf.push(b'"');
         }
-        buf.push(b'}');
+        if !feat.lod.is_empty() {
+            buf.extend_from_slice(br#","lod":""#);
+            buf.extend_from_slice(feat.lod.as_bytes());
+            buf.push(b'"');
+        }
+        if let Some(style) = feat.style {
+            buf.extend_from_slice(br#","style":""#);
+            buf.extend_from_slice(style.as_bytes());
+            buf.push(b'"');
+        }
+        if let Some(road_id) = feat.road_id {
+            buf.extend_from_slice(br#","road":"#);
+            write_u64(&mut buf, road_id as u64);
+        }
+        if let Some(inter_id) = feat.intersection_id {
+            buf.extend_from_slice(br#","intersection":"#);
+            write_u64(&mut buf, inter_id as u64);
+        }
+        if let Some(layer) = feat.layer {
+            buf.extend_from_slice(br#","layer":"#);
+            write_i64(&mut buf, layer as i64);
+        }
+        if let Some(gauge) = feat.gauge {
+            buf.extend_from_slice(br#","gauge":"#);
+            write_small_float(&mut buf, gauge)?;
+        }
+        if feat.embedded {
+            buf.extend_from_slice(br#","embedded":true"#);
+        }
+        if feat.tunnel {
+            buf.extend_from_slice(br#","tunnel":true"#);
+        }
+        if feat.tactile_paving {
+            buf.extend_from_slice(br#","tactile_paving":true"#);
+        }
+        if let Some(is_station) = feat.is_station {
+            if is_station {
+                buf.extend_from_slice(br#","is_station":true"#);
+            } else {
+                buf.extend_from_slice(br#","is_station":false"#);
+            }
+        }
+        if let Some(ref name) = feat.name {
+            buf.extend_from_slice(br#","name":"#);
+            write_json_str(&mut buf, name)?;
+        }
+        if let Some(ref ref_code) = feat.ref_code {
+            buf.extend_from_slice(br#","ref":"#);
+            write_json_str(&mut buf, ref_code)?;
+        }
+        if let Some(base_h) = feat.base_height_m {
+            buf.extend_from_slice(br#","base_height_m":"#);
+            write_small_float(&mut buf, base_h)?;
+        }
+        if let Some(h) = feat.height_m {
+            buf.extend_from_slice(br#","height_m":"#);
+            write_small_float(&mut buf, h)?;
+        }
+        if let Some(mat) = feat.material {
+            buf.extend_from_slice(br#","material":""#);
+            buf.extend_from_slice(mat.as_bytes());
+            buf.push(b'"');
+        }
+
+        buf.extend_from_slice(b"}}");
     }
 
     buf.extend_from_slice(b"]}");
-    // Safety: all bytes pushed are valid UTF-8 (ASCII punctuation/digits + UTF-8 strings).
     Ok(String::from_utf8(buf)?)
 }
 
-const DIGITS_200: &[u8; 200] = b"\
-0001020304050607080910111213141516171819\
-2021222324252627282930313233343536373839\
-4041424344454647484950515253545556575859\
-6061626364656667686970717273747576777879\
-8081828384858687888990919293949596979899";
-
 #[inline]
-fn write_rings(buf: &mut Vec<u8>, rings: &[Vec<Vec<f64>>], prec: Option<usize>) -> Result<()> {
+fn write_ring_flat(buf: &mut Vec<u8>, ring: &[[f64; 2]], prec: Option<usize>) -> Result<()> {
     buf.push(b'[');
-    for (ri, ring) in rings.iter().enumerate() {
-        if ri > 0 {
-            buf.push(b',');
-        }
-        buf.push(b'[');
-        if let Some(p) = prec {
-            let scale = POW10_U64[p];
-            let scale_f = scale as f64;
-            for (vi, pt) in ring.iter().enumerate() {
-                if pt.len() == 2
-                    && pt[0].is_finite()
-                    && pt[1].is_finite()
-                    && pt[0].abs() < 1000.0
-                    && pt[1].abs() < 1000.0
-                {
-                    let mut tmp = [0u8; 48];
-                    let mut pos = 0usize;
-                    if vi > 0 {
-                        tmp[pos] = b',';
-                        pos += 1;
-                    }
-                    tmp[pos] = b'[';
-                    pos += 1;
-                    pos += fmt_gps_fixed(pt[0], p, scale, scale_f, &mut tmp[pos..]);
+    if let Some(p) = prec {
+        let scale = POW10_U64[p];
+        let scale_f = scale as f64;
+        for (vi, &[x, y]) in ring.iter().enumerate() {
+            if x.is_finite() && y.is_finite() && x.abs() < 1000.0 && y.abs() < 1000.0 {
+                let mut tmp = [0u8; 48];
+                let mut pos = 0usize;
+                if vi > 0 {
                     tmp[pos] = b',';
                     pos += 1;
-                    pos += fmt_gps_fixed(pt[1], p, scale, scale_f, &mut tmp[pos..]);
-                    tmp[pos] = b']';
-                    pos += 1;
-                    buf.extend_from_slice(&tmp[..pos]);
-                } else {
-                    if vi > 0 {
-                        buf.push(b',');
-                    }
-                    buf.push(b'[');
-                    for (ci, &c) in pt.iter().enumerate() {
-                        if ci > 0 {
-                            buf.push(b',');
-                        }
-                        write_coord(buf, c, prec)?;
-                    }
-                    buf.push(b']');
                 }
-            }
-        } else {
-            for (vi, pt) in ring.iter().enumerate() {
+                tmp[pos] = b'[';
+                pos += 1;
+                pos += fmt_gps_fixed(x, p, scale, scale_f, &mut tmp[pos..]);
+                tmp[pos] = b',';
+                pos += 1;
+                pos += fmt_gps_fixed(y, p, scale, scale_f, &mut tmp[pos..]);
+                tmp[pos] = b']';
+                pos += 1;
+                buf.extend_from_slice(&tmp[..pos]);
+            } else {
                 if vi > 0 {
                     buf.push(b',');
                 }
                 buf.push(b'[');
-                for (ci, &c) in pt.iter().enumerate() {
-                    if ci > 0 {
-                        buf.push(b',');
-                    }
-                    serde_json::to_writer(&mut *buf, &c)?;
-                }
+                serde_json::to_writer(&mut *buf, &x)?;
+                buf.push(b',');
+                serde_json::to_writer(&mut *buf, &y)?;
                 buf.push(b']');
             }
         }
-        buf.push(b']');
+    } else {
+        for (vi, &[x, y]) in ring.iter().enumerate() {
+            if vi > 0 {
+                buf.push(b',');
+            }
+            buf.push(b'[');
+            serde_json::to_writer(&mut *buf, &x)?;
+            buf.push(b',');
+            serde_json::to_writer(&mut *buf, &y)?;
+            buf.push(b']');
+        }
     }
     buf.push(b']');
     Ok(())
@@ -202,7 +439,6 @@ fn fmt_gps_fixed(v: f64, p: usize, scale: u64, scale_f: f64, out: &mut [u8]) -> 
     let int_part = (abs / scale) as u32;
     let frac_part = (abs - (int_part as u64) * scale) as u32;
 
-    // GPS integer degrees are in 0..=999: write 1, 2, or 3 digits with zero loops.
     if int_part >= 100 {
         let h = int_part / 100;
         let rem = (int_part - h * 100) as usize * 2;
@@ -223,7 +459,6 @@ fn fmt_gps_fixed(v: f64, p: usize, scale: u64, scale_f: f64, out: &mut [u8]) -> 
     if frac_part != 0 {
         out[pos] = b'.';
         pos += 1;
-        // Fill p fractional digits backwards using u32 / 100 (compiles to magic mul, zero div).
         let frac_start = pos;
         let mut rem = frac_part;
         let mut cur = frac_start + p;
@@ -248,17 +483,14 @@ fn fmt_gps_fixed(v: f64, p: usize, scale: u64, scale_f: f64, out: &mut [u8]) -> 
 }
 
 #[inline]
-fn write_coord(buf: &mut Vec<u8>, v: f64, prec: Option<usize>) -> Result<()> {
-    if let Some(p) = prec {
-        if v.is_finite() && v.abs() < 1000.0 {
-            let scale = POW10_U64[p];
-            let mut tmp = [0u8; 20];
-            let n = fmt_gps_fixed(v, p, scale, scale as f64, &mut tmp);
-            buf.extend_from_slice(&tmp[..n]);
-            return Ok(());
-        }
+fn write_small_float(buf: &mut Vec<u8>, v: f64) -> Result<()> {
+    if v.is_finite() && v.abs() < 1000.0 {
+        let mut tmp = [0u8; 20];
+        let n = fmt_gps_fixed(v, 4, 10_000, 10_000.0, &mut tmp);
+        buf.extend_from_slice(&tmp[..n]);
+    } else {
+        serde_json::to_writer(buf, &v)?;
     }
-    serde_json::to_writer(buf, &v)?;
     Ok(())
 }
 
@@ -279,6 +511,14 @@ fn write_u64(buf: &mut Vec<u8>, mut n: u64) {
 }
 
 #[inline]
+fn write_i64(buf: &mut Vec<u8>, n: i64) {
+    if n < 0 {
+        buf.push(b'-');
+    }
+    write_u64(buf, n.unsigned_abs());
+}
+
+#[inline]
 fn write_json_str(buf: &mut Vec<u8>, s: &str) -> Result<()> {
     let bytes = s.as_bytes();
     if !bytes.iter().any(|&b| b == b'"' || b == b'\\' || b < 0x20) {
@@ -291,66 +531,57 @@ fn write_json_str(buf: &mut Vec<u8>, s: &str) -> Result<()> {
     Ok(())
 }
 
-#[inline]
-fn write_json_value(buf: &mut Vec<u8>, v: &JsonValue) -> Result<()> {
-    match v {
-        JsonValue::Null => buf.extend_from_slice(b"null"),
-        JsonValue::Bool(true) => buf.extend_from_slice(b"true"),
-        JsonValue::Bool(false) => buf.extend_from_slice(b"false"),
-        JsonValue::String(s) => write_json_str(buf, s)?,
-        JsonValue::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                write_u64(buf, u);
-            } else if let Some(i) = n.as_i64() {
-                if i < 0 {
-                    buf.push(b'-');
-                }
-                write_u64(buf, i.unsigned_abs());
-            } else {
-                serde_json::to_writer(buf, n)?;
-            }
-        }
-        _ => serde_json::to_writer(buf, v)?,
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use geojson::Geometry;
+    use serde_json::Value as JsonValue;
 
     #[test]
     fn test_fast_compact_geojson_matches_serde() {
-        let mut f1 = Feature::from(Geometry::new(GeoValue::Polygon(vec![vec![
-            vec![-111.9081400, 33.4147316],
-            vec![-0.0, 0.0],
-            vec![-111.9080000, 33.4150000],
-            vec![-111.9081400, 33.4147316],
-        ]])));
-        f1.set_property("type", "rail");
-        f1.set_property("road", 42usize);
-        f1.set_property("layer", -1isize);
-        f1.set_property("embedded", true);
-        f1.set_property("name", "King's \"Cross\" \\ Tube");
-        f1.set_property("height_m", 0.12);
+        let mut p1 = FlatPolygons::new();
+        p1.push_rect(
+            [-111.9081400, 33.4147316],
+            [-0.0, 0.0],
+            [-111.9080000, 33.4150000],
+            [-111.9081000, 33.4150000],
+        );
+        let mut f1 = RailFeature::new("rail", p1);
+        f1.railway_kind = "light_rail";
+        f1.lod = "closeup_3d";
+        f1.road_id = Some(42);
+        f1.layer = Some(-1);
+        f1.embedded = true;
+        f1.name = Some("King's \"Cross\" \\ Tube".to_string());
+        f1.height_m = Some(0.12);
 
-        let mut f2 = Feature::from(Geometry::new(GeoValue::MultiPolygon(vec![
-            vec![vec![
-                vec![-0.10234567, 51.50123456],
-                vec![-0.10234500, 51.50123456],
-                vec![-0.10234500, 51.50123500],
-                vec![-0.10234567, 51.50123456],
-            ]],
-        ])));
-        f2.set_property("type", "rail sleeper");
+        let mut p2 = FlatPolygons::new();
+        p2.push_rect(
+            [-0.10234567, 51.50123456],
+            [-0.10234500, 51.50123456],
+            [-0.10234500, 51.50123500],
+            [-0.10234567, 51.50123500],
+        );
+        p2.push_rect(
+            [-0.10234000, 51.50123456],
+            [-0.10233900, 51.50123456],
+            [-0.10233900, 51.50123500],
+            [-0.10234000, 51.50123500],
+        );
+        let mut f2 = RailFeature::new("rail sleeper", p2);
+        f2.railway_kind = "subway";
+        f2.lod = "closeup_3d";
 
         let features = vec![f1, f2];
         for prec in [0u8, 7u8, 8u8] {
-            let fast = serialize_features_compact(&features, prec).unwrap();
+            let fast = serialize_rail_features_compact(&features, prec).unwrap();
             let parsed_fast: JsonValue = serde_json::from_str(&fast).unwrap();
             assert_eq!(parsed_fast["type"], "FeatureCollection");
             assert_eq!(parsed_fast["features"].as_array().unwrap().len(), 2);
+            assert_eq!(parsed_fast["features"][0]["geometry"]["type"], "Polygon");
+            assert_eq!(
+                parsed_fast["features"][1]["geometry"]["type"],
+                "MultiPolygon"
+            );
             assert_eq!(
                 parsed_fast["features"][0]["properties"]["name"],
                 "King's \"Cross\" \\ Tube"
@@ -358,7 +589,6 @@ mod tests {
             assert_eq!(parsed_fast["features"][0]["properties"]["layer"], -1);
             assert_eq!(parsed_fast["features"][0]["properties"]["road"], 42);
             if prec == 7 {
-                // Trailing zeros and -0.0 are stripped cleanly
                 assert!(fast.contains("[-111.90814,33.4147316]"));
                 assert!(fast.contains("[0,0]"));
                 assert!(!fast.contains("-0,"));
