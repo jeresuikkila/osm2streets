@@ -267,18 +267,50 @@ pub(super) fn append_bridge_parapets(
         return;
     }
 
-    // Rhythmic concrete parapet pilasters / structural buttresses every ~12 m for 3D depth.
+    // Trackside precast concrete signaling/power cable trough tucked inside each exterior parapet
+    // wall (well outside sleeper ends) plus a continuous galvanized steel safety handrail atop the
+    // parapet (1.12–1.20 m) for human-scale 3rd-person viaduct depth.
+    let trough_w = 0.26;
+    let trough_off = (parapet_off - parapet_w * 0.5 - trough_w * 0.5 - 0.02).max(0.5);
+    let handrail_w = 0.08;
+    let mut trough_polys = FlatPolygons::new();
+    let mut handrail_polys = FlatPolygons::new();
+    if !bridge_sides.neg {
+        center_spine.append_offset_ring(-trough_off, trough_w, proj, &mut trough_polys);
+        center_spine.append_offset_ring(-parapet_off, handrail_w, proj, &mut handrail_polys);
+    }
+    if !bridge_sides.pos {
+        center_spine.append_offset_ring(trough_off, trough_w, proj, &mut trough_polys);
+        center_spine.append_offset_ring(parapet_off, handrail_w, proj, &mut handrail_polys);
+    }
+    push_flat_polygons(
+        out,
+        trough_polys,
+        "rail cable trough",
+        opts.batch_multi_polygons,
+    );
+
+    // Rhythmic concrete pilasters every 12 m + steel handrail stanchion posts every 4 m in a
+    // single O(V) pass along the viaduct centerline.
     let total_len = center.length().inner_meters();
-    if total_len < 6.0 {
+    if total_len < 4.0 {
+        push_flat_polygons(
+            out,
+            handrail_polys,
+            "rail bridge handrail",
+            opts.batch_multi_polygons,
+        );
         return;
     }
-    let pilaster_spacing: f64 = 12.0;
-    let first_d = (pilaster_spacing * 0.35).min(total_len * 0.5);
-    let max_d = (total_len - 2.0).max(first_d + 0.1);
+    let post_spacing: f64 = 4.0;
+    let first_d = 2.0_f64.min(total_len * 0.5);
+    let max_d = (total_len - 1.5).max(first_d + 0.1);
     let pilaster_off = parapet_off + 0.08;
     let mut pilaster_polys = FlatPolygons::new();
+    let mut post_polys = FlatPolygons::new();
     let mut dist_so_far = 0.0;
     let mut next_d = first_d;
+    let mut step_idx: usize = 0;
 
     for pair in center.points().windows(2) {
         let (p0, p1) = (pair[0], pair[1]);
@@ -299,15 +331,25 @@ pub(super) fn append_bridge_parapets(
                 let along = next_d - dist_so_far;
                 let cx = p0.x() + ux * along;
                 let cy = p0.y() + uy * along;
+                let emit_pilaster = step_idx % 3 == 0;
                 if !bridge_sides.neg {
-                    let pt = Pt2D::new(cx - nx * pilaster_off, cy - ny * pilaster_off);
-                    append_oriented_rect(pt, ux, uy, 0.46, 0.44, proj, &mut pilaster_polys);
+                    if emit_pilaster {
+                        let pt = Pt2D::new(cx - nx * pilaster_off, cy - ny * pilaster_off);
+                        append_oriented_rect(pt, ux, uy, 0.46, 0.44, proj, &mut pilaster_polys);
+                    }
+                    let post_pt = Pt2D::new(cx - nx * parapet_off, cy - ny * parapet_off);
+                    append_oriented_rect(post_pt, ux, uy, 0.07, 0.07, proj, &mut post_polys);
                 }
                 if !bridge_sides.pos {
-                    let pt = Pt2D::new(cx + nx * pilaster_off, cy + ny * pilaster_off);
-                    append_oriented_rect(pt, ux, uy, 0.46, 0.44, proj, &mut pilaster_polys);
+                    if emit_pilaster {
+                        let pt = Pt2D::new(cx + nx * pilaster_off, cy + ny * pilaster_off);
+                        append_oriented_rect(pt, ux, uy, 0.46, 0.44, proj, &mut pilaster_polys);
+                    }
+                    let post_pt = Pt2D::new(cx + nx * parapet_off, cy + ny * parapet_off);
+                    append_oriented_rect(post_pt, ux, uy, 0.07, 0.07, proj, &mut post_polys);
                 }
-                next_d += pilaster_spacing;
+                next_d += post_spacing;
+                step_idx += 1;
             }
         }
         dist_so_far = seg_end;
@@ -319,6 +361,18 @@ pub(super) fn append_bridge_parapets(
         out,
         pilaster_polys,
         "rail bridge pilaster",
+        opts.batch_multi_polygons,
+    );
+    push_flat_polygons(
+        out,
+        post_polys,
+        "rail bridge post",
+        opts.batch_multi_polygons,
+    );
+    push_flat_polygons(
+        out,
+        handrail_polys,
+        "rail bridge handrail",
         opts.batch_multi_polygons,
     );
 }
@@ -1097,6 +1151,9 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "rail bridge deck" => (0.00, 0.18, "bridge_concrete"),
         "rail bridge parapet" => (0.18, 0.68, "concrete_wall"),
         "rail bridge pilaster" => (0.18, 0.78, "concrete_wall"),
+        "rail bridge post" => (0.86, 0.32, "galvanized_steel"),
+        "rail bridge handrail" => (1.12, 0.08, "galvanized_steel"),
+        "rail cable trough" => (0.18, 0.14, "concrete_wall"),
         "rail tunnel portal pier" => (0.00, 4.80, "concrete_wall"),
         "rail tunnel portal lintel" => (3.85, 0.95, "concrete_wall"),
         "rail crossing deck" => {

@@ -4338,4 +4338,47 @@ mod tests {
         assert!(!types_high.contains(&"rail platform windscreen"));
         assert!(!types_high.contains(&"rail platform kiosk"));
     }
+
+    #[test]
+    fn test_viaduct_handrails_posts_and_cable_troughs() {
+        let mut tags = Tags::empty();
+        tags.insert("railway", "rail");
+        tags.insert("bridge", "viaduct");
+        tags.insert("layer", "1");
+        let net = make_single_road_network(tags, 40.0);
+
+        let feats_3d = net
+            .railway_features(&Filter::All, &RailwayRenderOptions::world_3d())
+            .unwrap();
+        let types_3d: Vec<_> = feats_3d
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        for expected in [
+            "rail bridge parapet",
+            "rail bridge pilaster",
+            "rail bridge post",
+            "rail bridge handrail",
+            "rail cable trough",
+        ] {
+            assert!(
+                types_3d.contains(&expected),
+                "CloseUp3D viaduct should emit {expected}, got: {types_3d:?}"
+            );
+        }
+
+        // Even with draw_bridge_parapets enabled at High LOD, CloseUp3D-only handrails, posts, and
+        // cable troughs must stay suppressed.
+        let mut high_opts = RailwayRenderOptions::for_lod(RailwayLod::High);
+        high_opts.draw_bridge_parapets = true;
+        let feats_high = net.railway_features(&Filter::All, &high_opts).unwrap();
+        let types_high: Vec<_> = feats_high
+            .iter()
+            .filter_map(|f| f.property("type").and_then(|v| v.as_str()))
+            .collect();
+        assert!(types_high.contains(&"rail bridge parapet"));
+        assert!(!types_high.contains(&"rail bridge handrail"));
+        assert!(!types_high.contains(&"rail bridge post"));
+        assert!(!types_high.contains(&"rail cable trough"));
+    }
 }
