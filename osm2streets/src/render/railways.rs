@@ -31,6 +31,7 @@ impl RailwayLod {
 
 /// Generator flags and LOD settings controlling railway and streetcar rendering.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RailwayRenderOptions {
     pub lod: RailwayLod,
 
@@ -47,6 +48,8 @@ pub struct RailwayRenderOptions {
     /// Include railways tagged `tunnel=yes`.
     pub include_tunnels: bool,
     /// Render flush tracks on regular highways tagged `embedded_rails=*`.
+    /// Lanes already covered by a separate `railway=*` way on the same layer are automatically
+    /// deduplicated so tracks are never double-drawn.
     pub include_embedded_on_roads: bool,
 
     /// Render ballast, paved, grass, concrete slab, or bridge deck track beds.
@@ -100,7 +103,7 @@ impl RailwayRenderOptions {
                 include_subways: true,
                 include_other_railways: true,
                 include_tunnels: false,
-                include_embedded_on_roads: false,
+                include_embedded_on_roads: true,
                 draw_track_bed: true,
                 draw_embedded_track_bed: false,
                 draw_sleepers: false,
@@ -122,7 +125,7 @@ impl RailwayRenderOptions {
                 include_subways: true,
                 include_other_railways: true,
                 include_tunnels: false,
-                include_embedded_on_roads: false,
+                include_embedded_on_roads: true,
                 draw_track_bed: true,
                 draw_embedded_track_bed: false,
                 draw_sleepers: true,
@@ -144,7 +147,7 @@ impl RailwayRenderOptions {
                 include_subways: true,
                 include_other_railways: true,
                 include_tunnels: false,
-                include_embedded_on_roads: false,
+                include_embedded_on_roads: true,
                 draw_track_bed: true,
                 draw_embedded_track_bed: false,
                 draw_sleepers: true,
@@ -195,6 +198,9 @@ impl StreetNetwork {
         let mut features = Vec::new();
         let gps = &self.gps_bounds;
 
+        let mut explicit_rail_roads: Vec<&Road> = Vec::new();
+        let mut embedded_candidates: Vec<(&Road, RailwayKind)> = Vec::new();
+
         for road in filter.roads(self) {
             if let Some(ref info) = road.railway {
                 if !opts.allows_kind(info.kind) {
@@ -203,14 +209,27 @@ impl StreetNetwork {
                 if info.is_tunnel && !opts.include_tunnels {
                     continue;
                 }
+                if opts.include_embedded_on_roads {
+                    explicit_rail_roads.push(road);
+                }
                 render_railway_road(road, info, gps, opts, &mut features);
             } else if opts.include_embedded_on_roads {
                 if let Some(kind) = road.embedded_rails {
                     if opts.allows_kind(kind) {
-                        render_embedded_rails_on_highway(road, kind, gps, opts, &mut features);
+                        embedded_candidates.push((road, kind));
                     }
                 }
             }
+        }
+
+        for (road, kind) in embedded_candidates {
+            // Skip synthetic embedded-on-highway rails if an explicit separate `railway=*` way
+            // already overlaps this highway on the same layer (common in OSM where both the street
+            // tags `embedded_rails=tram` and a separate `railway=tram` way is mapped).
+            if has_nearby_explicit_railway(road, &explicit_rail_roads) {
+                continue;
+            }
+            render_embedded_rails_on_highway(road, kind, gps, opts, &mut features);
         }
 
         if opts.draw_intersection_tracks || opts.draw_buffer_stops {
@@ -221,6 +240,42 @@ impl StreetNetwork {
 
         Ok(features)
     }
+}
+
+/// Returns true if any explicit `railway=*` road on the same layer passes within half the road's
+/// width (plus 2m margin) of `road`'s midpoint.
+fn has_nearby_explicit_railway(road: &Road, explicit_rails: &[&Road]) -> bool {
+    if explicit_rails.is_empty() {
+        return false;
+    }
+    let mid = road.center_line.middle();
+    let max_dist_sq = (road.half_width().inner_meters() + 2.0).powi(2);
+    for rail in explicit_rails {
+        if rail.layer != road.layer {
+            continue;
+        }
+        // Quick segment-to-point distance check.
+        for pair in rail.center_line.points().windows(2) {
+            if point_to_segment_dist_sq(mid, pair[0], pair[1]) <= max_dist_sq {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn point_to_segment_dist_sq(p: Pt2D, a: Pt2D, b: Pt2D) -> f64 {
+    let abx = b.x() - a.x();
+    let aby = b.y() - a.y();
+    let len_sq = abx * abx + aby * aby;
+    let t = if len_sq < 1e-9 {
+        0.0
+    } else {
+        (((p.x() - a.x()) * abx + (p.y() - a.y()) * aby) / len_sq).clamp(0.0, 1.0)
+    };
+    let dx = p.x() - (a.x() + t * abx);
+    let dy = p.y() - (a.y() + t * aby);
+    dx * dx + dy * dy
 }
 
 fn render_railway_road(
@@ -454,19 +509,14 @@ fn render_embedded_rails_on_highway(
 
     let chosen_lanes: Vec<&PolyLine> = {
         let mut selected = Vec::new();
-        let has_fwd = driving_indices
-            .iter()
-            .any(|&i| road.lane_specs_ltr[i].dir == crate::Direction::Forward);
-        let has_bwd = driving_indices
-            .iter()
-            .any(|&i| road.lane_specs_ltr[i].dir == crate::Direction::Backward);
-        if has_fwd && has_bwd {
-            // Pick the two lanes closest to the road centerline.
-            let mid = driving_indices.len() / 2;
-            if mid > 0 {
-                selected.push(&lane_centers[driving_indices[mid - 1]]);
-            }
-            selected.push(&lane_centers[driving_indices[mid]]);
+        // On bidirectional roads, pick the two innermost traffic lanes straddling the direction
+        // boundary (handles asymmetric lane counts like 4+2 without putting both tracks on one side).
+        if let Some(pair) = driving_indices
+            .windows(2)
+            .find(|w| road.lane_specs_ltr[w[0]].dir != road.lane_specs_ltr[w[1]].dir)
+        {
+            selected.push(&lane_centers[pair[0]]);
+            selected.push(&lane_centers[pair[1]]);
         } else {
             selected.push(&lane_centers[driving_indices[driving_indices.len() / 2]]);
         }
@@ -1630,13 +1680,9 @@ mod tests {
         road_tags.insert("highway", "secondary");
         road_tags.insert("lanes", "2");
         road_tags.insert("embedded_rails", "tram");
-        let road_net = make_single_road_network(road_tags, 25.0);
+        let mut road_net = make_single_road_network(road_tags, 25.0);
         let mut road_opts = RailwayRenderOptions::for_lod(RailwayLod::High);
-        assert!(road_net
-            .railway_features(&Filter::All, &road_opts)
-            .unwrap()
-            .is_empty());
-        road_opts.include_embedded_on_roads = true;
+        // Enabled by default when no separate railway=tram overlaps the street
         assert_eq!(
             road_net
                 .railway_features(&Filter::All, &road_opts)
@@ -1644,5 +1690,53 @@ mod tests {
                 .len(),
             2
         );
+        // Can be explicitly turned off via flag
+        road_opts.include_embedded_on_roads = false;
+        assert!(road_net
+            .railway_features(&Filter::All, &road_opts)
+            .unwrap()
+            .is_empty());
+
+        // Adding an overlapping explicit railway=tram deduplicates the synthetic embedded rails
+        let mut tram_tags = Tags::empty();
+        tram_tags.insert("railway", "tram");
+        tram_tags.insert("embedded", "yes");
+        let p0 = Pt2D::new(10.0, 10.5);
+        let p1 = Pt2D::new(35.0, 10.5);
+        let t0 = road_net.insert_intersection(
+            Vec::new(),
+            p0,
+            IntersectionKind::MapEdge,
+            IntersectionControl::Uncontrolled,
+        );
+        let t1 = road_net.insert_intersection(
+            Vec::new(),
+            p1,
+            IntersectionKind::MapEdge,
+            IntersectionControl::Uncontrolled,
+        );
+        let tid = road_net.next_road_id();
+        road_net.insert_road(Road::new(
+            tid,
+            Vec::new(),
+            t0,
+            t1,
+            PolyLine::must_new(vec![p0, p1]),
+            tram_tags,
+            &MapConfig::default(),
+        ));
+        road_opts.include_embedded_on_roads = true;
+        let deduped = road_net
+            .railway_features(&Filter::All, &road_opts)
+            .unwrap();
+        // Only the explicit tram way's grooves + rails are emitted (2 features, not 4)
+        assert_eq!(deduped.len(), 2);
+
+        // Partial JSON deserialization fills remaining flags from defaults
+        let parsed: RailwayRenderOptions =
+            serde_json::from_str(r#"{"lod":"Low","draw_sleepers":false}"#).unwrap();
+        assert_eq!(parsed.lod, RailwayLod::Low);
+        assert!(!parsed.draw_sleepers);
+        assert!(parsed.batch_multi_polygons);
     }
 }
