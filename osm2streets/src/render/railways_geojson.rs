@@ -403,27 +403,29 @@ fn write_ring_flat(buf: &mut Vec<u8>, ring: &[[f64; 2]], prec: Option<usize>) ->
 }
 
 #[inline(always)]
-fn fmt_pair_into<const P: usize>(x: f64, y: f64, dst: &mut [u8], pos: usize) -> usize {
-    let mut fx = [0u8; 16];
-    let nx = fmt_gps_fixed_const::<P>(x, &mut fx);
-    let mut fy = [0u8; 16];
-    let ny = fmt_gps_fixed_const::<P>(y, &mut fy);
-    dst[pos] = b'[';
-    let p1 = pos + 1;
-    dst[p1..p1 + nx].copy_from_slice(&fx[..nx]);
-    let p2 = p1 + nx;
-    dst[p2] = b',';
-    let p3 = p2 + 1;
-    dst[p3..p3 + ny].copy_from_slice(&fy[..ny]);
-    let p4 = p3 + ny;
-    dst[p4] = b']';
-    p4 + 1
+fn push_pair_fixed<const P: usize>(
+    buf: &mut Vec<u8>,
+    x: f64,
+    y: f64,
+    fx: &mut [u8; 16],
+    fy: &mut [u8; 16],
+) {
+    let nx = fmt_gps_fixed_const::<P>(x, fx);
+    let ny = fmt_gps_fixed_const::<P>(y, fy);
+    buf.push(b'[');
+    buf.extend_from_slice(&fx[..nx]);
+    buf.push(b',');
+    buf.extend_from_slice(&fy[..ny]);
+    buf.push(b']');
 }
 
 fn write_ring_fixed<const P: usize>(buf: &mut Vec<u8>, ring: &[[f64; 2]]) -> Result<()> {
+    let mut fx = [0u8; 16];
+    let mut fy = [0u8; 16];
+
     // Fast path for closed 4-corner rectangles (~97% of CloseUp3D polygons: sleepers, fasteners,
-    // insulators, bollards, furniture): format all 4 unique vertices + closing copy into a single
-    // stack buffer and append with one memcpy.
+    // insulators, droppers, bollards, posts): format 4 unique vertices straight into the pre-sized
+    // buffer with zero extra stack zero-fill and copy vertex 0 directly for the closing vertex.
     if ring.len() == 5 && ring[0][0] == ring[4][0] && ring[0][1] == ring[4][1] {
         let [v0, v1, v2, v3, _] = [ring[0], ring[1], ring[2], ring[3], ring[4]];
         if v0[0].is_finite()
@@ -443,21 +445,19 @@ fn write_ring_fixed<const P: usize>(buf: &mut Vec<u8>, ring: &[[f64; 2]]) -> Res
             && v3[0].abs() < 1000.0
             && v3[1].abs() < 1000.0
         {
-            let mut tmp = [0u8; 192];
-            tmp[0] = b'[';
-            let v0_end = fmt_pair_into::<P>(v0[0], v0[1], &mut tmp, 1);
-            tmp[v0_end] = b',';
-            let p1 = fmt_pair_into::<P>(v1[0], v1[1], &mut tmp, v0_end + 1);
-            tmp[p1] = b',';
-            let p2 = fmt_pair_into::<P>(v2[0], v2[1], &mut tmp, p1 + 1);
-            tmp[p2] = b',';
-            let p3 = fmt_pair_into::<P>(v3[0], v3[1], &mut tmp, p2 + 1);
-            tmp[p3] = b',';
-            let v0_len = v0_end - 1;
-            tmp.copy_within(1..v0_end, p3 + 1);
-            let end = p3 + 1 + v0_len;
-            tmp[end] = b']';
-            buf.extend_from_slice(&tmp[..=end]);
+            buf.push(b'[');
+            let v0_start = buf.len();
+            push_pair_fixed::<P>(buf, v0[0], v0[1], &mut fx, &mut fy);
+            let v0_end = buf.len();
+            buf.push(b',');
+            push_pair_fixed::<P>(buf, v1[0], v1[1], &mut fx, &mut fy);
+            buf.push(b',');
+            push_pair_fixed::<P>(buf, v2[0], v2[1], &mut fx, &mut fy);
+            buf.push(b',');
+            push_pair_fixed::<P>(buf, v3[0], v3[1], &mut fx, &mut fy);
+            buf.push(b',');
+            buf.extend_from_within(v0_start..v0_end);
+            buf.push(b']');
             return Ok(());
         }
     }
@@ -483,9 +483,7 @@ fn write_ring_fixed<const P: usize>(buf: &mut Vec<u8>, ring: &[[f64; 2]]) -> Res
         }
         let v_start = buf.len();
         if x.is_finite() && y.is_finite() && x.abs() < 1000.0 && y.abs() < 1000.0 {
-            let mut tmp = [0u8; 40];
-            let end = fmt_pair_into::<P>(x, y, &mut tmp, 0);
-            buf.extend_from_slice(&tmp[..end]);
+            push_pair_fixed::<P>(buf, x, y, &mut fx, &mut fy);
         } else {
             buf.push(b'[');
             serde_json::to_writer(&mut *buf, &x)?;
@@ -507,6 +505,8 @@ fn write_ring_fixed_dyn(buf: &mut Vec<u8>, ring: &[[f64; 2]], p: usize) -> Resul
     let scale_f = scale as f64;
     let last_idx = ring.len().saturating_sub(1);
     let mut v0_range: Option<(usize, usize)> = None;
+    let mut fx = [0u8; 16];
+    let mut fy = [0u8; 16];
 
     for (vi, &[x, y]) in ring.iter().enumerate() {
         if vi == last_idx && vi > 0 {
@@ -523,18 +523,13 @@ fn write_ring_fixed_dyn(buf: &mut Vec<u8>, ring: &[[f64; 2]], p: usize) -> Resul
         }
         let v_start = buf.len();
         if x.is_finite() && y.is_finite() && x.abs() < 1000.0 && y.abs() < 1000.0 {
-            let mut fx = [0u8; 16];
             let nx = fmt_gps_fixed(x, p, scale, scale_f, &mut fx);
-            let mut fy = [0u8; 16];
             let ny = fmt_gps_fixed(y, p, scale, scale_f, &mut fy);
-            let mut tmp = [0u8; 40];
-            tmp[0] = b'[';
-            tmp[1..1 + nx].copy_from_slice(&fx[..nx]);
-            tmp[1 + nx] = b',';
-            let p3 = 2 + nx;
-            tmp[p3..p3 + ny].copy_from_slice(&fy[..ny]);
-            tmp[p3 + ny] = b']';
-            buf.extend_from_slice(&tmp[..=p3 + ny]);
+            buf.push(b'[');
+            buf.extend_from_slice(&fx[..nx]);
+            buf.push(b',');
+            buf.extend_from_slice(&fy[..ny]);
+            buf.push(b']');
         } else {
             buf.push(b'[');
             serde_json::to_writer(&mut *buf, &x)?;
@@ -609,8 +604,9 @@ fn fmt_gps_fixed_const<const P: usize>(v: f64, out: &mut [u8; 16]) -> usize {
             let lo = frac_part - hi * 10_000;
             let d0 = hi / 100;
             let d12 = (hi - d0 * 100) as usize * 2;
-            let d34 = (lo / 100) as usize * 2;
-            let d56 = (lo - (lo / 100) * 100) as usize * 2;
+            let lo_q = lo / 100;
+            let d34 = lo_q as usize * 2;
+            let d56 = (lo - lo_q * 100) as usize * 2;
 
             out[fs] = b'0' + d0 as u8;
             out[fs + 1] = DIGITS_200[d12];
