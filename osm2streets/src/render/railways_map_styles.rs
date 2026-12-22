@@ -1,11 +1,11 @@
 use geojson::Feature;
-use geom::{GPSBounds, PolyLine, Pt2D};
+use geom::{PolyLine, Pt2D};
 
 use super::railways::{
     append_sleeper_rings, build_connector_polyline, compute_track_centers, match_arm_tracks,
-    maybe_simplify, pair_railway_arms, polyline_ribbon_ring, push_polygons, safe_shift,
-    stamp_intersection_props, CartographicPattern, RailArm, RailwayLod, RailwayRenderOptions,
-    RailwayStyle,
+    maybe_simplify, offset_ribbon_ring, pair_railway_arms, polyline_ribbon_ring, push_polygons,
+    stamp_intersection_props, CartographicPattern, GpsProjector, RailArm, RailwayLod,
+    RailwayRenderOptions, RailwayStyle,
 };
 use crate::railway::{RailwayInfo, RailwayKind};
 use crate::{Intersection, LaneType, Road, StreetNetwork};
@@ -14,7 +14,7 @@ use crate::{Intersection, LaneType, Road, StreetNetwork};
 pub(super) fn render_map_style_road(
     road: &Road,
     info: &RailwayInfo,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
@@ -97,7 +97,7 @@ pub(super) fn render_map_style_road(
 pub(super) fn render_map_style_embedded_highway(
     road: &Road,
     kind: RailwayKind,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
@@ -194,7 +194,7 @@ pub(super) fn render_map_style_embedded_highway(
 pub(super) fn render_map_style_intersection(
     streets: &StreetNetwork,
     intersection: &Intersection,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
@@ -326,7 +326,7 @@ fn emit_map_track_geometry(
     track: &PolyLine,
     kind: RailwayKind,
     is_tunnel: bool,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     b: &mut MapGeometryBuckets<'_>,
 ) {
@@ -348,7 +348,7 @@ fn emit_cartographic_track(
     track: &PolyLine,
     kind: RailwayKind,
     is_tunnel: bool,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     b: &mut MapGeometryBuckets<'_>,
 ) {
@@ -389,10 +389,8 @@ fn emit_cartographic_track(
                         b.tram_casings.push(vec![ring]);
                     }
                     for side in [-1.0, 1.0] {
-                        if let Some(shifted) = safe_shift(track, side * 0.42) {
-                            if let Some(ring) = polyline_ribbon_ring(&shifted, 0.22, gps) {
-                                b.tram_lines.push(vec![ring]);
-                            }
+                        if let Some(ring) = offset_ribbon_ring(track, side * 0.42, 0.22, gps) {
+                            b.tram_lines.push(vec![ring]);
                         }
                     }
                 }
@@ -463,7 +461,7 @@ fn emit_transit_map_track(
     track: &PolyLine,
     kind: RailwayKind,
     is_tunnel: bool,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     opts: &RailwayRenderOptions,
     b: &mut MapGeometryBuckets<'_>,
 ) {
@@ -537,7 +535,7 @@ pub(super) fn append_dash_rings(
     dash_len: f64,
     gap_len: f64,
     width: f64,
-    gps: &GPSBounds,
+    gps: &GpsProjector,
     out_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
 ) {
     let pts = track.points();
@@ -601,7 +599,7 @@ pub(super) fn append_dash_rings(
 }
 
 /// Builds a fast mitered/beveled ribbon ring directly from a short list of points (zero earcut).
-pub(super) fn fast_strip_ring(pts: &[Pt2D], width: f64, gps: &GPSBounds) -> Option<Vec<Vec<f64>>> {
+pub(super) fn fast_strip_ring(pts: &[Pt2D], width: f64, gps: &GpsProjector) -> Option<Vec<Vec<f64>>> {
     if pts.len() < 2 {
         return None;
     }
@@ -618,16 +616,16 @@ pub(super) fn fast_strip_ring(pts: &[Pt2D], width: f64, gps: &GPSBounds) -> Opti
         }
         let nx = (-dy / len) * hw;
         let ny = (dx / len) * hw;
-        let c0 = Pt2D::new(p0.x() - nx, p0.y() - ny).to_gps(gps);
-        let c1 = Pt2D::new(p1.x() - nx, p1.y() - ny).to_gps(gps);
-        let c2 = Pt2D::new(p1.x() + nx, p1.y() + ny).to_gps(gps);
-        let c3 = Pt2D::new(p0.x() + nx, p0.y() + ny).to_gps(gps);
+        let c0 = gps.project_xy(p0.x() - nx, p0.y() - ny);
+        let c1 = gps.project_xy(p1.x() - nx, p1.y() - ny);
+        let c2 = gps.project_xy(p1.x() + nx, p1.y() + ny);
+        let c3 = gps.project_xy(p0.x() + nx, p0.y() + ny);
         return Some(vec![
-            vec![c0.x(), c0.y()],
-            vec![c1.x(), c1.y()],
-            vec![c2.x(), c2.y()],
-            vec![c3.x(), c3.y()],
-            vec![c0.x(), c0.y()],
+            vec![c0[0], c0[1]],
+            vec![c1[0], c1[1]],
+            vec![c2[0], c2[1]],
+            vec![c3[0], c3[1]],
+            vec![c0[0], c0[1]],
         ]);
     }
 
@@ -678,10 +676,8 @@ pub(super) fn fast_strip_ring(pts: &[Pt2D], width: f64, gps: &GPSBounds) -> Opti
             }
         };
         let p = clean[idx];
-        let lp = Pt2D::new(p.x() + nx * hw, p.y() + ny * hw).to_gps(gps);
-        let rp = Pt2D::new(p.x() - nx * hw, p.y() - ny * hw).to_gps(gps);
-        left.push(vec![lp.x(), lp.y()]);
-        right.push(vec![rp.x(), rp.y()]);
+        left.push(gps.project_vec(p.x() + nx * hw, p.y() + ny * hw));
+        right.push(gps.project_vec(p.x() - nx * hw, p.y() - ny * hw));
     }
 
     let mut ring = Vec::with_capacity(left.len() + right.len() + 1);

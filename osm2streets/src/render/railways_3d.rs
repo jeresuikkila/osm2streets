@@ -1,9 +1,9 @@
 use geojson::Feature;
-use geom::{GPSBounds, PolyLine, Pt2D};
+use geom::{PolyLine, Pt2D};
 
 use super::railways::{
-    offset_ribbon_ring, oriented_rect_ring, polyline_ribbon_ring, push_polygons, RailArm,
-    RailwayRenderOptions,
+    offset_ribbon_ring, oriented_rect_ring, polyline_ribbon_ring, push_polygons, GpsProjector,
+    RailArm, RailwayRenderOptions,
 };
 use crate::railway::{RailwayElectrification, RailwayInfo, RailwayKind};
 
@@ -28,7 +28,7 @@ pub(super) fn append_sleeper_and_fastener_rings(
     sleeper_length: f64,
     sleeper_width: f64,
     half_gauge: f64,
-    gps: &GPSBounds,
+    proj: &GpsProjector,
     out_sleepers: &mut Vec<Vec<Vec<Vec<f64>>>>,
     mut out_fasteners: Option<&mut Vec<Vec<Vec<Vec<f64>>>>>,
 ) {
@@ -90,17 +90,17 @@ pub(super) fn append_sleeper_and_fastener_rings(
                 let cx = p0.x() + ux * along;
                 let cy = p0.y() + uy * along;
 
-                let c0 = Pt2D::new(cx - tx - nx, cy - ty - ny).to_gps(gps);
-                let c1 = Pt2D::new(cx + tx - nx, cy + ty - ny).to_gps(gps);
-                let c2 = Pt2D::new(cx + tx + nx, cy + ty + ny).to_gps(gps);
-                let c3 = Pt2D::new(cx - tx + nx, cy - ty + ny).to_gps(gps);
+                let c0 = proj.project_xy(cx - tx - nx, cy - ty - ny);
+                let c1 = proj.project_xy(cx + tx - nx, cy + ty - ny);
+                let c2 = proj.project_xy(cx + tx + nx, cy + ty + ny);
+                let c3 = proj.project_xy(cx - tx + nx, cy - ty + ny);
 
                 out_sleepers.push(vec![vec![
-                    vec![c0.x(), c0.y()],
-                    vec![c1.x(), c1.y()],
-                    vec![c2.x(), c2.y()],
-                    vec![c3.x(), c3.y()],
-                    vec![c0.x(), c0.y()],
+                    vec![c0[0], c0[1]],
+                    vec![c1[0], c1[1]],
+                    vec![c2[0], c2[1]],
+                    vec![c3[0], c3[1]],
+                    vec![c0[0], c0[1]],
                 ]]);
 
                 if let Some(ref mut fast) = out_fasteners {
@@ -108,17 +108,17 @@ pub(super) fn append_sleeper_and_fastener_rings(
                         let fx = cx + nx_u * (side * half_gauge);
                         let fy = cy + ny_u * (side * half_gauge);
 
-                        let p_0 = Pt2D::new(fx - ftx - fnx, fy - fty - fny).to_gps(gps);
-                        let p_1 = Pt2D::new(fx + ftx - fnx, fy + fty - fny).to_gps(gps);
-                        let p_2 = Pt2D::new(fx + ftx + fnx, fy + fty + fny).to_gps(gps);
-                        let p_3 = Pt2D::new(fx - ftx + fnx, fy - fty + fny).to_gps(gps);
+                        let p_0 = proj.project_xy(fx - ftx - fnx, fy - fty - fny);
+                        let p_1 = proj.project_xy(fx + ftx - fnx, fy + fty - fny);
+                        let p_2 = proj.project_xy(fx + ftx + fnx, fy + fty + fny);
+                        let p_3 = proj.project_xy(fx - ftx + fnx, fy - fty + fny);
 
                         fast.push(vec![vec![
-                            vec![p_0.x(), p_0.y()],
-                            vec![p_1.x(), p_1.y()],
-                            vec![p_2.x(), p_2.y()],
-                            vec![p_3.x(), p_3.y()],
-                            vec![p_0.x(), p_0.y()],
+                            vec![p_0[0], p_0[1]],
+                            vec![p_1[0], p_1[1]],
+                            vec![p_2[0], p_2[1]],
+                            vec![p_3[0], p_3[1]],
+                            vec![p_0[0], p_0[1]],
                         ]]);
                     }
                 }
@@ -138,7 +138,7 @@ pub(super) fn append_tram_aprons(
     tracks: &[PolyLine],
     half_gauge: f64,
     rail_w: f64,
-    gps: &GPSBounds,
+    proj: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
@@ -147,7 +147,7 @@ pub(super) fn append_tram_aprons(
     let mut apron_polys = Vec::new();
     for track in tracks {
         for side in [-1.0, 1.0] {
-            if let Some(ring) = offset_ribbon_ring(track, side * apron_off, apron_w, gps) {
+            if let Some(ring) = offset_ribbon_ring(track, side * apron_off, apron_w, proj) {
                 apron_polys.push(vec![ring]);
             }
         }
@@ -155,11 +155,35 @@ pub(super) fn append_tram_aprons(
     push_polygons(out, apron_polys, "tram apron", opts.batch_multi_polygons);
 }
 
+/// Appends concrete edging curbs flanking grassy tram / light-rail track beds (`surface=grass`).
+pub(super) fn append_grass_borders(
+    center: &PolyLine,
+    bed_width: f64,
+    proj: &GpsProjector,
+    opts: &RailwayRenderOptions,
+    out: &mut Vec<Feature>,
+) {
+    let border_w = 0.16;
+    let border_off = bed_width / 2.0 + border_w * 0.5;
+    let mut border_polys = Vec::new();
+    for side in [-1.0, 1.0] {
+        if let Some(ring) = offset_ribbon_ring(center, side * border_off, border_w, proj) {
+            border_polys.push(vec![ring]);
+        }
+    }
+    push_polygons(
+        out,
+        border_polys,
+        "rail grass border",
+        opts.batch_multi_polygons,
+    );
+}
+
 /// Appends raised concrete safety parapets along both outer edges of elevated railway bridges/viaducts.
 pub(super) fn append_bridge_parapets(
     center: &PolyLine,
     bed_width: f64,
-    gps: &GPSBounds,
+    proj: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
@@ -167,7 +191,7 @@ pub(super) fn append_bridge_parapets(
     let parapet_off = bed_width / 2.0 + parapet_w * 0.45;
     let mut parapet_polys = Vec::new();
     for side in [-1.0, 1.0] {
-        if let Some(ring) = offset_ribbon_ring(center, side * parapet_off, parapet_w, gps) {
+        if let Some(ring) = offset_ribbon_ring(center, side * parapet_off, parapet_w, proj) {
             parapet_polys.push(vec![ring]);
         }
     }
@@ -186,14 +210,14 @@ pub(super) fn append_catenary_features(
     track_centers: &[PolyLine],
     bed_width: f64,
     info: &RailwayInfo,
-    gps: &GPSBounds,
+    proj: &GpsProjector,
     opts: &RailwayRenderOptions,
     out: &mut Vec<Feature>,
 ) {
     // 1. Overhead contact wire centered above each track (drawn for both streetcars and open rail).
     let mut wire_polys = Vec::new();
     for track in track_centers {
-        if let Some(ring) = polyline_ribbon_ring(track, 0.055, gps) {
+        if let Some(ring) = polyline_ribbon_ring(track, 0.055, proj) {
             wire_polys.push(vec![ring]);
         }
     }
@@ -252,11 +276,13 @@ pub(super) fn append_catenary_features(
                 let cy = p0.y() + uy * along;
 
                 let mast_pt = Pt2D::new(cx + nx * mast_offset, cy + ny * mast_offset);
-                mast_polys.push(vec![oriented_rect_ring(mast_pt, ux, uy, 0.28, 0.28, gps)]);
+                mast_polys.push(vec![oriented_rect_ring(
+                    mast_pt, ux, uy, 0.28, 0.28, proj,
+                )]);
 
                 let arm_pt = Pt2D::new(cx + nx * arm_center_offset, cy + ny * arm_center_offset);
                 arm_polys.push(vec![oriented_rect_ring(
-                    arm_pt, ux, uy, arm_len, 0.14, gps,
+                    arm_pt, ux, uy, arm_len, 0.14, proj,
                 )]);
 
                 next_mast += mast_spacing;
@@ -278,7 +304,7 @@ pub(super) fn append_switch_details(
     curves: &[PolyLine],
     half_gauge: f64,
     rail_w: f64,
-    gps: &GPSBounds,
+    proj: &GpsProjector,
     guard_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
     frog_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
 ) {
@@ -295,7 +321,7 @@ pub(super) fn append_switch_details(
         let d_end = len * 0.74;
         if let Some(sub) = extract_sub_polyline(curve, d_start, d_end) {
             for side in [-1.0, 1.0] {
-                if let Some(ring) = offset_ribbon_ring(&sub, side * guard_off, guard_w, gps) {
+                if let Some(ring) = offset_ribbon_ring(&sub, side * guard_off, guard_w, proj) {
                     guard_polys.push(vec![ring]);
                 }
             }
@@ -308,7 +334,7 @@ pub(super) fn append_switch_details(
         let c0 = &curves[0];
         let c1 = &curves[1];
         if let Some((frog_pt, ux, uy)) = estimate_frog_nose(c0, c1, half_gauge) {
-            let ring = oriented_rect_ring(frog_pt, ux, uy, 0.26, 1.15, gps);
+            let ring = oriented_rect_ring(frog_pt, ux, uy, 0.26, 1.15, proj);
             frog_polys.push(vec![ring]);
         }
     }
@@ -317,7 +343,7 @@ pub(super) fn append_switch_details(
 /// Appends signal / gate mast posts at the outer corners of a rail-road grade crossing.
 pub(super) fn append_crossing_posts(
     arms: &[RailArm<'_>],
-    gps: &GPSBounds,
+    proj: &GpsProjector,
     post_polys: &mut Vec<Vec<Vec<Vec<f64>>>>,
 ) {
     for arm in arms {
@@ -340,7 +366,9 @@ pub(super) fn append_crossing_posts(
             p_right.x() - ux * 0.65 + nx * half_clear,
             p_right.y() - uy * 0.65 + ny * half_clear,
         );
-        post_polys.push(vec![oriented_rect_ring(post_pt, ux, uy, 0.24, 0.24, gps)]);
+        post_polys.push(vec![oriented_rect_ring(
+            post_pt, ux, uy, 0.24, 0.24, proj,
+        )]);
 
         // If multi-track, also guard the far left approach shoulder.
         if n > 1 {
@@ -352,7 +380,7 @@ pub(super) fn append_crossing_posts(
                 p_left.y() - luy * 0.65 + lny * half_clear,
             );
             post_polys.push(vec![oriented_rect_ring(
-                left_pt, lux, luy, 0.24, 0.24, gps,
+                left_pt, lux, luy, 0.24, 0.24, proj,
             )]);
         }
     }
@@ -381,6 +409,7 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
         "rail ballast shoulder" => (0.00, 0.08, "ballast_dark"),
         "rail ballast" => (0.00, 0.14, "ballast"),
         "rail bed grass" => (0.00, 0.10, "grass"),
+        "rail grass border" => (0.00, 0.12, "concrete_curb"),
         "rail bed concrete" => (0.00, 0.10, "concrete"),
         "rail bed paved" => (0.00, 0.02, "asphalt"),
         "rail bridge deck" => (0.00, 0.18, "bridge_concrete"),
@@ -390,6 +419,13 @@ fn elevation_and_material(rtype: &str, is_flush: bool) -> (f64, f64, &'static st
                 (0.012, 0.016, "crossing_panel")
             } else {
                 (0.01, 0.22, "crossing_panel")
+            }
+        }
+        "rail crossing tactile" => {
+            if is_flush {
+                (0.026, 0.012, "tactile_yellow")
+            } else {
+                (0.225, 0.016, "tactile_yellow")
             }
         }
         "rail sleeper" => (0.09, 0.10, "wood"),
