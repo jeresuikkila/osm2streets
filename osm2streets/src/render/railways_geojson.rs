@@ -256,8 +256,13 @@ pub(super) fn serialize_rail_features_compact(
     features: &[RailFeature],
     precision_decimals: u8,
 ) -> Result<String> {
-    let est_verts: usize = features.iter().map(|f| f.polys.coords.len()).sum();
-    let capacity = 64 + features.len() * 256 + est_verts * 29;
+    let mut est_verts: usize = 0;
+    let mut est_polys: usize = 0;
+    for f in features {
+        est_verts += f.polys.coords.len();
+        est_polys += f.polys.len();
+    }
+    let capacity = 64 + features.len() * 300 + est_verts * 31 + est_polys * 4;
     let mut buf: Vec<u8> = Vec::with_capacity(capacity);
     buf.extend_from_slice(br#"{"type":"FeatureCollection","features":["#);
 
@@ -397,8 +402,66 @@ fn write_ring_flat(buf: &mut Vec<u8>, ring: &[[f64; 2]], prec: Option<usize>) ->
     }
 }
 
+#[inline(always)]
+fn fmt_pair_into<const P: usize>(x: f64, y: f64, dst: &mut [u8], pos: usize) -> usize {
+    let mut fx = [0u8; 16];
+    let nx = fmt_gps_fixed_const::<P>(x, &mut fx);
+    let mut fy = [0u8; 16];
+    let ny = fmt_gps_fixed_const::<P>(y, &mut fy);
+    dst[pos] = b'[';
+    let p1 = pos + 1;
+    dst[p1..p1 + nx].copy_from_slice(&fx[..nx]);
+    let p2 = p1 + nx;
+    dst[p2] = b',';
+    let p3 = p2 + 1;
+    dst[p3..p3 + ny].copy_from_slice(&fy[..ny]);
+    let p4 = p3 + ny;
+    dst[p4] = b']';
+    p4 + 1
+}
+
 fn write_ring_fixed<const P: usize>(buf: &mut Vec<u8>, ring: &[[f64; 2]]) -> Result<()> {
-    buf.reserve(ring.len() * 30 + 2);
+    // Fast path for closed 4-corner rectangles (~97% of CloseUp3D polygons: sleepers, fasteners,
+    // insulators, bollards, furniture): format all 4 unique vertices + closing copy into a single
+    // stack buffer and append with one memcpy.
+    if ring.len() == 5 && ring[0][0] == ring[4][0] && ring[0][1] == ring[4][1] {
+        let [v0, v1, v2, v3, _] = [ring[0], ring[1], ring[2], ring[3], ring[4]];
+        if v0[0].is_finite()
+            && v0[1].is_finite()
+            && v1[0].is_finite()
+            && v1[1].is_finite()
+            && v2[0].is_finite()
+            && v2[1].is_finite()
+            && v3[0].is_finite()
+            && v3[1].is_finite()
+            && v0[0].abs() < 1000.0
+            && v0[1].abs() < 1000.0
+            && v1[0].abs() < 1000.0
+            && v1[1].abs() < 1000.0
+            && v2[0].abs() < 1000.0
+            && v2[1].abs() < 1000.0
+            && v3[0].abs() < 1000.0
+            && v3[1].abs() < 1000.0
+        {
+            let mut tmp = [0u8; 192];
+            tmp[0] = b'[';
+            let v0_end = fmt_pair_into::<P>(v0[0], v0[1], &mut tmp, 1);
+            tmp[v0_end] = b',';
+            let p1 = fmt_pair_into::<P>(v1[0], v1[1], &mut tmp, v0_end + 1);
+            tmp[p1] = b',';
+            let p2 = fmt_pair_into::<P>(v2[0], v2[1], &mut tmp, p1 + 1);
+            tmp[p2] = b',';
+            let p3 = fmt_pair_into::<P>(v3[0], v3[1], &mut tmp, p2 + 1);
+            tmp[p3] = b',';
+            let v0_len = v0_end - 1;
+            tmp.copy_within(1..v0_end, p3 + 1);
+            let end = p3 + 1 + v0_len;
+            tmp[end] = b']';
+            buf.extend_from_slice(&tmp[..=end]);
+            return Ok(());
+        }
+    }
+
     buf.push(b'[');
     let last_idx = ring.len().saturating_sub(1);
     let mut v0_range: Option<(usize, usize)> = None;
@@ -420,14 +483,9 @@ fn write_ring_fixed<const P: usize>(buf: &mut Vec<u8>, ring: &[[f64; 2]]) -> Res
         }
         let v_start = buf.len();
         if x.is_finite() && y.is_finite() && x.abs() < 1000.0 && y.abs() < 1000.0 {
-            let mut tmp = [0u8; 44];
-            tmp[0] = b'[';
-            let mut pos = 1 + fmt_gps_fixed_const::<P>(x, &mut tmp[1..]);
-            tmp[pos] = b',';
-            pos += 1;
-            pos += fmt_gps_fixed_const::<P>(y, &mut tmp[pos..]);
-            tmp[pos] = b']';
-            buf.extend_from_slice(&tmp[..=pos]);
+            let mut tmp = [0u8; 40];
+            let end = fmt_pair_into::<P>(x, y, &mut tmp, 0);
+            buf.extend_from_slice(&tmp[..end]);
         } else {
             buf.push(b'[');
             serde_json::to_writer(&mut *buf, &x)?;
@@ -444,7 +502,6 @@ fn write_ring_fixed<const P: usize>(buf: &mut Vec<u8>, ring: &[[f64; 2]]) -> Res
 }
 
 fn write_ring_fixed_dyn(buf: &mut Vec<u8>, ring: &[[f64; 2]], p: usize) -> Result<()> {
-    buf.reserve(ring.len() * 30 + 2);
     buf.push(b'[');
     let scale = POW10_U64[p];
     let scale_f = scale as f64;
@@ -466,14 +523,18 @@ fn write_ring_fixed_dyn(buf: &mut Vec<u8>, ring: &[[f64; 2]], p: usize) -> Resul
         }
         let v_start = buf.len();
         if x.is_finite() && y.is_finite() && x.abs() < 1000.0 && y.abs() < 1000.0 {
-            let mut tmp = [0u8; 44];
+            let mut fx = [0u8; 16];
+            let nx = fmt_gps_fixed(x, p, scale, scale_f, &mut fx);
+            let mut fy = [0u8; 16];
+            let ny = fmt_gps_fixed(y, p, scale, scale_f, &mut fy);
+            let mut tmp = [0u8; 40];
             tmp[0] = b'[';
-            let mut pos = 1 + fmt_gps_fixed(x, p, scale, scale_f, &mut tmp[1..]);
-            tmp[pos] = b',';
-            pos += 1;
-            pos += fmt_gps_fixed(y, p, scale, scale_f, &mut tmp[pos..]);
-            tmp[pos] = b']';
-            buf.extend_from_slice(&tmp[..=pos]);
+            tmp[1..1 + nx].copy_from_slice(&fx[..nx]);
+            tmp[1 + nx] = b',';
+            let p3 = 2 + nx;
+            tmp[p3..p3 + ny].copy_from_slice(&fy[..ny]);
+            tmp[p3 + ny] = b']';
+            buf.extend_from_slice(&tmp[..=p3 + ny]);
         } else {
             buf.push(b'[');
             serde_json::to_writer(&mut *buf, &x)?;
@@ -500,18 +561,80 @@ fn round_to_i64_fast(scaled: f64) -> i64 {
     }
 }
 
-/// Const-precision division-free GPS coordinate formatter (`P` in `1..=9`).
+/// Const-precision division-free GPS coordinate formatter (`P` in `1..=9`) writing into a
+/// fixed-size `[u8; 16]` buffer so LLVM eliminates all slice bounds checks.
 #[inline(always)]
-fn fmt_gps_fixed_const<const P: usize>(v: f64, out: &mut [u8]) -> usize {
+fn fmt_gps_fixed_const<const P: usize>(v: f64, out: &mut [u8; 16]) -> usize {
     let scale: u64 = POW10_U64[P];
     let scale_f: f64 = scale as f64;
+    if P == 7 {
+        let scaled = round_to_i64_fast(v * 10_000_000.0);
+        if scaled == 0 {
+            out[0] = b'0';
+            return 1;
+        }
+        let mut pos = 0usize;
+        let abs = if scaled < 0 {
+            out[0] = b'-';
+            pos = 1;
+            (-scaled) as u64
+        } else {
+            scaled as u64
+        };
+        let int_part = (abs / 10_000_000) as u32;
+        let frac_part = (abs - (int_part as u64) * 10_000_000) as u32;
+
+        if int_part >= 100 {
+            let h = int_part / 100;
+            let rem = (int_part - h * 100) as usize * 2;
+            out[pos] = b'0' + h as u8;
+            out[pos + 1] = DIGITS_200[rem];
+            out[pos + 2] = DIGITS_200[rem + 1];
+            pos += 3;
+        } else if int_part >= 10 {
+            let idx = int_part as usize * 2;
+            out[pos] = DIGITS_200[idx];
+            out[pos + 1] = DIGITS_200[idx + 1];
+            pos += 2;
+        } else {
+            out[pos] = b'0' + int_part as u8;
+            pos += 1;
+        }
+
+        if frac_part != 0 {
+            out[pos] = b'.';
+            let fs = pos + 1;
+            // Split 7-digit fraction into independent 3-digit hi + 4-digit lo chunks for ILP.
+            let hi = frac_part / 10_000;
+            let lo = frac_part - hi * 10_000;
+            let d0 = hi / 100;
+            let d12 = (hi - d0 * 100) as usize * 2;
+            let d34 = (lo / 100) as usize * 2;
+            let d56 = (lo - (lo / 100) * 100) as usize * 2;
+
+            out[fs] = b'0' + d0 as u8;
+            out[fs + 1] = DIGITS_200[d12];
+            out[fs + 2] = DIGITS_200[d12 + 1];
+            out[fs + 3] = DIGITS_200[d34];
+            out[fs + 4] = DIGITS_200[d34 + 1];
+            out[fs + 5] = DIGITS_200[d56];
+            out[fs + 6] = DIGITS_200[d56 + 1];
+
+            let mut end = fs + 7;
+            while end > fs + 1 && out[end - 1] == b'0' {
+                end -= 1;
+            }
+            pos = end;
+        }
+        return pos;
+    }
     fmt_gps_fixed(v, P, scale, scale_f, out)
 }
 
-/// Formats a GPS coordinate (`|v| < 1000.0`, `p` in `1..=9`) into `out` (at least 16 bytes)
+/// Formats a GPS coordinate (`|v| < 1000.0`, `p` in `1..=9`) into `out` (`[u8; 16]`)
 /// using division-free u32 arithmetic and a 2-digit lookup table. Returns bytes written.
 #[inline(always)]
-fn fmt_gps_fixed(v: f64, p: usize, scale: u64, scale_f: f64, out: &mut [u8]) -> usize {
+fn fmt_gps_fixed(v: f64, p: usize, scale: u64, scale_f: f64, out: &mut [u8; 16]) -> usize {
     let scaled = round_to_i64_fast(v * scale_f);
     if scaled == 0 {
         out[0] = b'0';
@@ -574,7 +697,7 @@ fn fmt_gps_fixed(v: f64, p: usize, scale: u64, scale_f: f64, out: &mut [u8]) -> 
 #[inline]
 fn write_small_float(buf: &mut Vec<u8>, v: f64) -> Result<()> {
     if v.is_finite() && v.abs() < 1000.0 {
-        let mut tmp = [0u8; 20];
+        let mut tmp = [0u8; 16];
         let n = fmt_gps_fixed_const::<4>(v, &mut tmp);
         buf.extend_from_slice(&tmp[..n]);
     } else {

@@ -200,6 +200,7 @@
     "rail switch box",
     "rail bridge parapet",
     "rail bridge pilaster",
+    "rail cable trough",
     "rail buffer frame",
     "rail buffer stop",
     "rail buffer pad",
@@ -214,6 +215,8 @@
     "transit stop halo",
   ];
   const overheadTypes = [
+    "rail bridge post",
+    "rail bridge handrail",
     "rail signal base",
     "rail signal post",
     "rail signal head",
@@ -260,6 +263,9 @@
     "rail bridge deck": "#62676E",
     "rail bridge parapet": "#9EA3AA",
     "rail bridge pilaster": "#888E96",
+    "rail bridge post": "#6B7482",
+    "rail bridge handrail": "#8D96A4",
+    "rail cable trough": "#A5AAB0",
     "rail tunnel portal pier": "#8E939B",
     "rail tunnel portal lintel": "#7B8088",
     "rail crossing deck": "#766C62",
