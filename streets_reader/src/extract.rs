@@ -23,6 +23,8 @@ pub struct OsmExtract {
     pub traffic_signals: HashMap<HashablePt2D, Option<Direction>>,
     pub cycleway_stop_lines: Vec<(HashablePt2D, Option<Direction>)>,
     pub crossings: HashMap<HashablePt2D, Crossing>,
+    /// Tram stops, light-rail stations, and railway halts extracted from OSM nodes.
+    pub railway_stops: Vec<osm2streets::RailwayStop>,
 }
 
 impl OsmExtract {
@@ -36,11 +38,27 @@ impl OsmExtract {
             traffic_signals: HashMap::new(),
             cycleway_stop_lines: Vec::new(),
             crossings: HashMap::new(),
+            railway_stops: Vec::new(),
         }
     }
 
     pub fn handle_node(&mut self, id: NodeID, node: &Node) {
         self.osm_node_ids.insert(node.pt.to_hashable(), id);
+
+        if let Some(stop) = osm2streets::RailwayStop::from_osm_node_tags(node.pt, &node.tags) {
+            if let Some(existing) = self.railway_stops.iter_mut().find(|other| {
+                other.kind == stop.kind
+                    && other.name.is_some()
+                    && other.name == stop.name
+                    && other.pt.dist_to(stop.pt).inner_meters() < 15.0
+            }) {
+                if stop.is_station && !existing.is_station {
+                    *existing = stop;
+                }
+            } else {
+                self.railway_stops.push(stop);
+            }
+        }
 
         if node.tags.is(osm::HIGHWAY, "traffic_signals") {
             let dir = parse_dir(node.tags.get("traffic_signals:direction"));
@@ -79,13 +97,27 @@ impl OsmExtract {
         }
 
         // First deal with railways.
-        if tags.is("railway", "light_rail") {
-            self.roads.push((id, way.pts.clone(), tags.clone()));
-            return true;
-        }
-        if tags.is("railway", "rail") && cfg.include_railroads {
-            self.roads.push((id, way.pts.clone(), tags.clone()));
-            return true;
+        if let Some(railway) = tags.get("railway") {
+            let is_tunnel = tags
+                .get("tunnel")
+                .is_some_and(|v| !v.is_empty() && v != "no");
+            let keep = match railway.as_str() {
+                "light_rail" => true,
+                "rail" => cfg.include_railroads,
+                "tram" => cfg.include_trams,
+                "subway" => cfg.include_subways,
+                "narrow_gauge" | "monorail" | "funicular" | "preserved" | "miniature" => {
+                    cfg.include_other_railways
+                }
+                _ => false,
+            };
+            if keep {
+                if is_tunnel && !cfg.include_underground_railways {
+                    return false;
+                }
+                self.roads.push((id, way.pts.clone(), tags.clone()));
+                return true;
+            }
         }
 
         let highway = if let Some(x) = tags.get(osm::HIGHWAY) {

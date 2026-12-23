@@ -573,8 +573,24 @@ pub struct MapConfig {
     pub turn_on_red: bool,
     /// OSM railway=rail will be included as light rail if so. Cosmetic only.
     pub include_railroads: bool,
+    /// Include streetcars / tramways (`railway=tram`).
+    #[serde(default)]
+    pub include_trams: bool,
+    /// Include rapid transit / metro (`railway=subway`).
+    #[serde(default)]
+    pub include_subways: bool,
+    /// Include other railways (`narrow_gauge`, `monorail`, `funicular`, `preserved`, `miniature`).
+    #[serde(default)]
+    pub include_other_railways: bool,
+    /// Include railways tagged `tunnel=yes` (default true for backwards compatibility).
+    #[serde(default = "default_true")]
+    pub include_underground_railways: bool,
     pub inferred_kerbs: bool,
     pub date_time: Option<NaiveDateTime>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl MapConfig {
@@ -590,8 +606,23 @@ impl MapConfig {
             vehicle_width_for_parking_spots: Distance::meters(3.0),
             turn_on_red: true,
             include_railroads: true,
+            include_trams: false,
+            include_subways: false,
+            include_other_railways: false,
+            include_underground_railways: true,
             inferred_kerbs: true,
             date_time: None,
         }
+    }
+
+    /// Returns a `MapConfig` with streetcars, subways, and all other surface railways enabled.
+    pub fn with_all_railways() -> Self {
+        let mut cfg = Self::default();
+        cfg.include_railroads = true;
+        cfg.include_trams = true;
+        cfg.include_subways = true;
+        cfg.include_other_railways = true;
+        cfg.include_underground_railways = false;
+        cfg
     }
 }

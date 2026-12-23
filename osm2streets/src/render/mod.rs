@@ -4,6 +4,11 @@ pub use lane_markings::{ArrowPlacement, ArrowStyle, LinePattern, LineStyle, Mark
 mod marking;
 mod output;
 mod paint;
+mod railways;
+mod railways_3d;
+mod railways_geojson;
+mod railways_map_styles;
+pub use railways::{CartographicPattern, RailwayLod, RailwayRenderOptions, RailwayStyle};
 
 use std::collections::{BTreeMap, BTreeSet};
 

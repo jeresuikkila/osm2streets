@@ -79,6 +79,9 @@ impl InputRoad {
             complicated_turn_restrictions: Vec::new(),
             stop_line_start: StopLine::dummy(),
             stop_line_end: StopLine::dummy(),
+            railway: None,
+            embedded_rails: None,
+            railway_platform: None,
         }
     }
 }

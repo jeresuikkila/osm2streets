@@ -72,6 +72,11 @@ const layerZorder = [
   "intersection-polygons",
   "lane-markings",
   "intersection-markings",
+  "railways-bed",
+  "railways-sleepers",
+  "railways-rails",
+  "railways-overhead",
+  "railways-3d",
 
   // Street Explorer only
   "movements",
