@@ -2,7 +2,7 @@ use anyhow::Result;
 use geojson::Feature;
 use geom::{Distance, Line, PolyLine, Polygon, Pt2D, Ring};
 
-use super::lane_markings::{LinePattern, LineStyle, MarkingStyle};
+use super::lane_markings::{centre_line_between, LinePattern, LineStyle, MarkingStyle};
 use super::{serialize_features, Filter};
 use crate::road::RoadEdge;
 use crate::{BufferType, CrossingKind, DrivingSide, Intersection, LaneType, Road, StreetNetwork};
@@ -579,6 +579,12 @@ fn boundary_ends(
     let mut bounds = Vec::new();
     for (k, pair) in lanes.windows(2).enumerate() {
         let kind = if pair[0].dir != pair[1].dir {
+            // as along the road itself; a two-way cycle track's line is broken, and not the street's centre
+            if !centre_line_between(pair[0].lt, pair[1].lt)
+                || (pair[0].lt == LaneType::Biking && pair[1].lt == LaneType::Biking)
+            {
+                continue;
+            }
             "center line"
         } else if let Some((kind, _)) = style.between(pair[0].lt, pair[1].lt) {
             kind

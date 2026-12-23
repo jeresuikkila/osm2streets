@@ -157,6 +157,18 @@ impl LineStyle {
     }
 }
 
+/// Whether a centre line is painted between two neighbouring lanes of different directions: only between two lanes of
+/// moving traffic.
+pub(super) fn centre_line_between(a: LaneType, b: LaneType) -> bool {
+    let traffic = |lt| {
+        matches!(
+            lt,
+            LaneType::Driving | LaneType::Bus | LaneType::Biking | LaneType::SharedLeftTurn
+        )
+    };
+    traffic(a) && traffic(b)
+}
+
 impl StreetNetwork {
     /// Generate polygons representing lane markings, with a property indicating type.
     pub fn to_lane_markings_geojson(&self, filter: &Filter) -> Result<String> {
@@ -188,16 +200,7 @@ impl StreetNetwork {
                 // buffer or a footway beside traffic going the other way (the left kerb of a one-way street, a
                 // contraflow cycle track behind a kerb) has none: no road paints a centre line there.
                 if pair[0].dir != pair[1].dir {
-                    let traffic = |lt: LaneType| {
-                        matches!(
-                            lt,
-                            LaneType::Driving
-                                | LaneType::Bus
-                                | LaneType::Biking
-                                | LaneType::SharedLeftTurn
-                        )
-                    };
-                    if !(traffic(pair[0].lt) && traffic(pair[1].lt)) {
+                    if !centre_line_between(pair[0].lt, pair[1].lt) {
                         continue;
                     }
                     let between = lane_centers[idx].shift_right(pair[0].width / 2.0)?;
