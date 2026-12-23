@@ -148,11 +148,19 @@ pub(crate) fn on_off_ramp(
                 &thick1.id
             })
             .unwrap();
-        if other.dst_i == results.intersection_id {
-            other.center_line = other.center_line.clone().extend(extra.reversed()).ok()?;
+        // Only the length survives (see `Results::trimmed_center_pts`): the road will be drawn
+        // lengthened straight ahead, not along the bend of the thick road, so the polygon has to
+        // meet it there.
+        let length = other.center_line.length() + extra.length();
+        other.center_line = if other.dst_i == results.intersection_id {
+            other.center_line.extend_to_length(length)
         } else {
-            other.center_line = extra.extend(other.center_line.clone()).ok()?;
-        }
+            other
+                .center_line
+                .reversed()
+                .extend_to_length(length)
+                .reversed()
+        };
     }
 
     // Don't use polygon_from_corners() here. It looks for additional corners, which don't make
