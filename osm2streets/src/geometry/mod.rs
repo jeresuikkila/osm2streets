@@ -79,6 +79,9 @@ impl InputRoad {
             complicated_turn_restrictions: Vec::new(),
             stop_line_start: StopLine::dummy(),
             stop_line_end: StopLine::dummy(),
+            railway: None,
+            embedded_rails: None,
+            railway_platform: None,
         }
     }
 }
@@ -179,7 +182,7 @@ fn polygon_from_corners(
     for id in sorted_road_ids {
         sorted_roads.push(roads[id].to_road());
     }
-    let mut edges = RoadEdge::calculate(sorted_roads.iter().collect(), i);
+    let mut edges = RoadEdge::try_calculate(sorted_roads.iter().collect(), i)?;
     edges.push(edges[0].clone());
 
     // Form the intersection polygon by using the endpoints of each road edge.
@@ -218,6 +221,17 @@ fn polygon_from_corners(
                     if dist < one.pl.length() / 2.0 {
                         continue;
                     }
+                }
+
+                // Roads that part at a flat angle still overlap a little where they are trimmed (see
+                // `general_case::trim_to_corners`): the collision is out on the roads, not a corner of the intersection.
+                let out_on = |pl: &PolyLine| {
+                    pl.dist_along_of_point(corner)
+                        .map(|(dist, _)| dist < pl.length() - Distance::meters(0.5))
+                        .unwrap_or(false)
+                };
+                if out_on(&one.pl) && out_on(&two.pl) {
+                    continue;
                 }
 
                 endpts.push(corner);

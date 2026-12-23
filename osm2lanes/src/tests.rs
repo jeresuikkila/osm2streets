@@ -399,3 +399,33 @@ fn test_roads_always_have_width() {
     }
     assert!(ok);
 }
+
+#[test]
+fn test_railway_lane_specs() {
+    for railway in [
+        "tram",
+        "light_rail",
+        "rail",
+        "subway",
+        "monorail",
+        "funicular",
+        "narrow_gauge",
+        "preserved",
+        "miniature",
+    ] {
+        let mut tags = Tags::empty();
+        tags.insert("railway", railway);
+        let specs = get_lane_specs_ltr(&tags, &MapConfig::default());
+        assert_eq!(
+            specs.len(),
+            1,
+            "expected 1 lane for railway={railway}, got {specs:?}"
+        );
+        assert_eq!(
+            specs[0].lt,
+            crate::LaneType::LightRail,
+            "expected LightRail lane type for railway={railway}"
+        );
+        assert!(specs[0].width.inner_meters() > 0.0);
+    }
+}

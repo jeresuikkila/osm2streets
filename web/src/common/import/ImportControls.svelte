@@ -25,6 +25,11 @@
     inferred_kerbs: boolean;
     date_time: string | undefined;
     override_driving_side: string;
+    include_railroads: boolean;
+    include_trams: boolean;
+    include_subways: boolean;
+    include_other_railways: boolean;
+    include_underground_railways: boolean;
   }
 
   type Imported =

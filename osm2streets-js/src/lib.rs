@@ -8,11 +8,16 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 use osm2streets::{
-    osm, DebugStreets, DrivingSide, Filter, IntersectionID, LaneID, MapConfig, Placement, RoadID,
-    RoadSideID, SideOfRoad, Sidepath, StreetNetwork, Transformation,
+    osm, CartographicPattern, DebugStreets, DrivingSide, Filter, IntersectionID, LaneID, MapConfig,
+    Placement, RailwayLod, RailwayRenderOptions, RailwayStyle, RoadID, RoadSideID, SideOfRoad,
+    Sidepath, StreetNetwork, Transformation,
 };
 
 static SETUP_LOGGER: Once = Once::new();
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct ImportOptions {
@@ -23,6 +28,16 @@ pub struct ImportOptions {
     inferred_kerbs: bool,
     date_time: Option<NaiveDateTime>,
     override_driving_side: String,
+    #[serde(default = "default_true")]
+    include_railroads: bool,
+    #[serde(default)]
+    include_trams: bool,
+    #[serde(default)]
+    include_subways: bool,
+    #[serde(default)]
+    include_other_railways: bool,
+    #[serde(default = "default_true")]
+    include_underground_railways: bool,
 }
 
 #[wasm_bindgen]
@@ -62,6 +77,11 @@ impl JsStreetNetwork {
         let mut cfg = MapConfig::default();
         cfg.inferred_sidewalks = input.inferred_sidewalks;
         cfg.inferred_kerbs = input.inferred_kerbs;
+        cfg.include_railroads = input.include_railroads;
+        cfg.include_trams = input.include_trams;
+        cfg.include_subways = input.include_subways;
+        cfg.include_other_railways = input.include_other_railways;
+        cfg.include_underground_railways = input.include_underground_railways;
         cfg.date_time = input.date_time;
         cfg.override_driving_side = match input.override_driving_side.as_str() {
             "" => None,
@@ -120,6 +140,70 @@ impl JsStreetNetwork {
             .to_intersection_markings_geojson(&Filter::All)
             .unwrap()
     }
+
+    #[wasm_bindgen(js_name = toRailwaysGeojson)]
+    pub fn to_railways_geojson(&self, options: JsValue) -> Result<String, JsValue> {
+        let opts: RailwayRenderOptions = if options.is_undefined() || options.is_null() {
+            RailwayRenderOptions::default()
+        } else {
+            serde_wasm_bindgen::from_value(options)?
+        };
+        self.inner
+            .to_railways_geojson(&Filter::All, &opts)
+            .map_err(err_to_js)
+    }
+}
+
+fn parse_railway_lod(lod: &str) -> Result<RailwayLod, JsValue> {
+    match lod.to_ascii_lowercase().as_str() {
+        "low" => Ok(RailwayLod::Low),
+        "medium" | "med" => Ok(RailwayLod::Medium),
+        "high" => Ok(RailwayLod::High),
+        "closeup_3d" | "closeup3d" | "3d" | "world_3d" => Ok(RailwayLod::CloseUp3D),
+        other => Err(JsValue::from_str(&format!(
+            "Unknown RailwayLod = {other} (expected Low, Medium, High, or CloseUp3D)"
+        ))),
+    }
+}
+
+#[wasm_bindgen(js_name = railwayRenderOptionsForLod)]
+pub fn railway_render_options_for_lod(lod: &str) -> Result<JsValue, JsValue> {
+    let lod = parse_railway_lod(lod)?;
+    serde_wasm_bindgen::to_value(&RailwayRenderOptions::for_lod(lod)).map_err(err_to_js)
+}
+
+#[wasm_bindgen(js_name = railwayRenderOptionsForStyleAndLod)]
+pub fn railway_render_options_for_style_and_lod(style: &str, lod: &str) -> Result<JsValue, JsValue> {
+    let lod = parse_railway_lod(lod)?;
+    let mut opts = match style.to_ascii_lowercase().as_str() {
+        "realistic" => RailwayRenderOptions::for_style_and_lod(RailwayStyle::Realistic, lod),
+        "world_3d" | "closeup_3d" | "closeup3d" => RailwayRenderOptions::world_3d(),
+        "cartographic" | "cartographic_dash" | "dash" => {
+            RailwayRenderOptions::cartographic(lod)
+        }
+        "cartographic_ticks" | "ticks" => {
+            let mut o = RailwayRenderOptions::cartographic(lod);
+            o.cartographic_pattern = CartographicPattern::CrossTicks;
+            o
+        }
+        "transit_map" | "transit" => RailwayRenderOptions::transit_map(lod),
+        other => {
+            return Err(JsValue::from_str(&format!(
+                "Unknown RailwayStyle = {other} (expected Realistic, Cartographic, CartographicTicks, TransitMap, or World3D)"
+            )));
+        }
+    };
+    if matches!(
+        style.to_ascii_lowercase().as_str(),
+        "world_3d" | "closeup_3d" | "closeup3d"
+    ) {
+        opts.lod = RailwayLod::CloseUp3D;
+    }
+    serde_wasm_bindgen::to_value(&opts).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+impl JsStreetNetwork {
 
     #[wasm_bindgen(js_name = getDebugSteps)]
     pub fn get_debug_steps(&self) -> Vec<JsValue> {

@@ -7,6 +7,11 @@
     inferred_kerbs: true,
     date_time: undefined as string | undefined,
     override_driving_side: "",
+    include_railroads: true,
+    include_trams: true,
+    include_subways: false,
+    include_other_railways: true,
+    include_underground_railways: false,
   };
 
   let date_time: string;
@@ -61,6 +66,33 @@
     <input type="checkbox" bind:checked={settings.inferred_kerbs} />
     Infer kerbs
   </label>
+
+  <div>
+    Railways:
+    <label>
+      <input type="checkbox" bind:checked={settings.include_trams} />
+      Streetcars / trams
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={settings.include_railroads} />
+      Heavy rail
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={settings.include_subways} />
+      Subways / metro
+    </label>
+    <label>
+      <input type="checkbox" bind:checked={settings.include_other_railways} />
+      Other railways (monorail, narrow gauge, funicular)
+    </label>
+    <label>
+      <input
+        type="checkbox"
+        bind:checked={settings.include_underground_railways}
+      />
+      Include underground tunnels
+    </label>
+  </div>
 
   <div>
     Change the time and date:

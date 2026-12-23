@@ -1,7 +1,7 @@
 use std::collections::{hash_map::Entry, HashMap};
 
 use abstutil::Timer;
-use geom::{HashablePt2D, PolyLine, Pt2D};
+use geom::{Distance, HashablePt2D, PolyLine, Pt2D};
 use osm2streets::{
     Direction, IntersectionControl, IntersectionID, IntersectionKind, Road, RoadID, StreetNetwork,
     TrafficInterruption,
@@ -17,6 +17,12 @@ pub fn split_up_roads(
     timer: &mut Timer,
 ) -> HashMap<HashablePt2D, RoadID> {
     timer.start("splitting up roads");
+
+    streets.railway_stops = input
+        .railway_stops
+        .drain(..)
+        .filter(|s| streets.boundary_polygon.contains_pt(s.pt))
+        .collect();
 
     // Note all logic here is based on treating points as HashablePt2D, not as OSM node IDs. That's
     // because some members of way.pts might be synthetic, from clipping.
@@ -242,7 +248,7 @@ pub fn split_up_roads(
                     }
 
                     // Specify the explicit vehicle stop line
-                    if let Some((dist, _)) = road.reference_line.dist_along_of_point(pt.to_pt2d()) {
+                    if let Some(dist) = dist_along_nearest(&road.reference_line, pt.to_pt2d()) {
                         let stop_line = if dir == Direction::Forward {
                             &mut road.stop_line_end
                         } else {
@@ -251,9 +257,6 @@ pub fn split_up_roads(
                         stop_line.vehicle_distance = Some(dist);
                         stop_line.interruption = TrafficInterruption::Signal;
                     }
-                    // TODO If dist_along_of_point fails, it's because we smoothed the line. This
-                    // is a great reason to instead just find the closest point on the line and
-                    // then the distance.
                 }
                 // TODO What should we do more generally with traffic signals on ways that don't
                 // specify a direction?
@@ -267,7 +270,7 @@ pub fn split_up_roads(
         timer.next();
         if let Some(road) = pt_to_road.get(&pt).and_then(|r| streets.roads.get_mut(r)) {
             if let Some(dir) = dir {
-                if let Some((dist, _)) = road.reference_line.dist_along_of_point(pt.to_pt2d()) {
+                if let Some(dist) = dist_along_nearest(&road.reference_line, pt.to_pt2d()) {
                     let stop_line = if dir == Direction::Forward {
                         &mut road.stop_line_end
                     } else {
@@ -298,7 +301,7 @@ pub fn split_up_roads(
         }
 
         if let Some(road) = pt_to_road.get(&pt).and_then(|r| streets.roads.get_mut(r)) {
-            if let Some((dist, _)) = road.reference_line.dist_along_of_point(pt.to_pt2d()) {
+            if let Some(dist) = dist_along_nearest(&road.reference_line, pt.to_pt2d()) {
                 // We don't know the direction. Arbitrarily snap to the start or end if it's within
                 // 30% of the length. If it's in the middle 40%, it might be a mid-block crossing?
                 let pct = dist / road.reference_line.length();
@@ -335,12 +338,27 @@ fn simplify_linestring(pts: Vec<Pt2D>) -> Vec<Pt2D> {
     // together, actually break PolyLine shifting:
     // https://github.com/a-b-street/abstreet/issues/833
     //
-    // The epsilon is in units of meters; points closer than this will get simplified. 0.1 is too
-    // loose -- a curve with too many points was still broken, but 1.0 was too aggressive -- curves
-    // got noticeably flattened. At 0.5, some intersetion polygons get a bit worse, but only in
-    // places where they were already pretty broken.
-    let epsilon = 0.5;
-    Pt2D::simplify_rdp(pts, epsilon)
+    // The epsilon is in units of meters; a line may move this far from where it was. This used to be 0.5, which
+    // flattened every gentle curve into straight pieces with a visible kink between them. What breaks shifting is
+    // points close together, so those are thinned out on their own.
+    let epsilon = 0.05;
+    Pt2D::simplify_rdp(spread_out(pts, 1.0), epsilon)
+}
+
+/// The line without the interior points less than `least` meters from the point kept before them, or from the end.
+fn spread_out(pts: Vec<Pt2D>, least: f64) -> Vec<Pt2D> {
+    let Some(end) = pts.last().copied() else {
+        return pts;
+    };
+    let near = |a: Pt2D, b: Pt2D| (a.x() - b.x()).hypot(a.y() - b.y()) < least;
+    let last = pts.len() - 1;
+    let mut out: Vec<Pt2D> = Vec::with_capacity(pts.len());
+    for (i, p) in pts.into_iter().enumerate() {
+        if i == 0 || i == last || !near(p, out[out.len() - 1]) && !near(p, end) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// A map's entries ordered by position (x, then y), for a deterministic iteration order.
@@ -351,4 +369,27 @@ fn sorted_by_pt<V>(map: HashMap<HashablePt2D, V>) -> Vec<(HashablePt2D, V)> {
         a.x().total_cmp(&b.x()).then(a.y().total_cmp(&b.y()))
     });
     v
+}
+
+/// The distance along a road to a node of it. The line may have been simplified or smoothed since, so that the node
+/// is a little off it.
+fn dist_along_nearest(line: &PolyLine, pt: Pt2D) -> Option<Distance> {
+    if let Some((dist, _)) = line.dist_along_of_point(pt) {
+        return Some(dist);
+    }
+    let mut best: Option<(Distance, Distance)> = None;
+    let mut before = Distance::ZERO;
+    for l in line.lines() {
+        let (a, b) = (l.pt1(), l.pt2());
+        let (dx, dy) = (b.x() - a.x(), b.y() - a.y());
+        let t = ((pt.x() - a.x()) * dx + (pt.y() - a.y()) * dy) / (dx * dx + dy * dy);
+        let t = t.clamp(0.0, 1.0);
+        let off = pt.dist_to(Pt2D::new(a.x() + t * dx, a.y() + t * dy));
+        if best.map_or(true, |(d, _)| off < d) {
+            best = Some((off, before + l.length() * t));
+        }
+        before += l.length();
+    }
+    best.filter(|(off, _)| *off < Distance::meters(3.0))
+        .map(|(_, dist)| dist)
 }

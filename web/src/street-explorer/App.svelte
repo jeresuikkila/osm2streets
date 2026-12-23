@@ -17,6 +17,7 @@
   import RenderIntersectionPolygons from "../common/layers/RenderIntersectionPolygons.svelte";
   import RenderLaneMarkings from "../common/layers/RenderLaneMarkings.svelte";
   import RenderLanePolygons from "../common/layers/RenderLanePolygons.svelte";
+  import RenderRailways from "../common/layers/RenderRailways.svelte";
   import DynamicConnectedRoads from "../common/layers/DynamicConnectedRoads.svelte";
   import DynamicMovementArrows from "../common/layers/DynamicMovementArrows.svelte";
   import DynamicRoadOrdering from "../common/layers/DynamicRoadOrdering.svelte";
@@ -87,6 +88,7 @@
           </Popup>
         </RenderLanePolygons>
         <RenderLaneMarkings />
+        <RenderRailways />
 
         <hr />
 

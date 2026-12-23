@@ -31,12 +31,26 @@ pub fn osm_to_street_network(
     cfg: MapConfig,
     timer: &mut Timer,
 ) -> Result<(StreetNetwork, Document)> {
+    osm_to_street_network_with_edits(input_bytes, clip_pts, cfg, &|_, _| {}, timer)
+}
+
+/// `osm_to_street_network`, with `edit` called on the clipped document (ways with their points in this network's
+/// metres, the driving side known) before anything reads its tags: the place for a region's defaults where OSM leaves
+/// something out (e.g. parallel parking on both sides of an untagged city street, none on the inner side of a dual
+/// carriageway).
+pub fn osm_to_street_network_with_edits(
+    input_bytes: &[u8],
+    clip_pts: Option<Vec<LonLat>>,
+    cfg: MapConfig,
+    edit: &dyn Fn(&mut Document, DrivingSide),
+    timer: &mut Timer,
+) -> Result<(StreetNetwork, Document)> {
     let mut streets = StreetNetwork::blank();
     // Note that DrivingSide is still incorrect. It'll be set in extract_osm, before Road::new
     // happens in split_ways.
     streets.config = cfg;
 
-    let (extract, doc) = extract_osm(&mut streets, input_bytes, clip_pts, timer)?;
+    let (extract, doc) = extract_osm(&mut streets, input_bytes, clip_pts, edit, timer)?;
     split_ways::split_up_roads(&mut streets, extract, timer);
 
     // Cul-de-sacs aren't supported yet.
@@ -83,6 +97,7 @@ fn extract_osm(
     streets: &mut StreetNetwork,
     input_bytes: &[u8],
     clip_pts: Option<Vec<LonLat>>,
+    edit: &dyn Fn(&mut Document, DrivingSide),
     timer: &mut Timer,
 ) -> Result<(OsmExtract, Document)> {
     let mut doc = Document::read(
@@ -107,6 +122,8 @@ fn extract_osm(
     }
 
     detect_country_code(streets);
+
+    edit(&mut doc, streets.config.driving_side);
 
     let mut out = OsmExtract::new();
 

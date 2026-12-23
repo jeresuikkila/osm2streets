@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use geom::{InfiniteLine, PolyLine, Pt2D};
+use geom::{Distance, InfiniteLine, PolyLine, Pt2D};
 
 use super::{polygon_from_corners, Results};
 use crate::road::RoadEdge;
-use crate::{CommonEndpoint, InputRoad, RoadID};
+use crate::{CommonEndpoint, DrivingSide, InputRoad, IntersectionID, Road, RoadID};
 
 /// Handles intersections with at least 3 roads.
 pub fn trim_to_corners(
@@ -31,7 +31,8 @@ pub fn trim_to_corners(
     }
 
     // Look at every adjacent pair of edges
-    let mut edges = RoadEdge::calculate(sorted_roads.iter().collect(), results.intersection_id);
+    let mut edges =
+        RoadEdge::try_calculate(sorted_roads.iter().collect(), results.intersection_id)?;
     edges.push(edges[0].clone());
 
     for pair in edges.windows(2) {
@@ -42,6 +43,11 @@ pub fn trim_to_corners(
         if one.road == two.road {
             continue;
         }
+
+        // Two roads that part at a flat angle touch far down the road, for the last centimetres they overlap. Let them
+        // overlap a little there, instead of clearing all of that road.
+        let pulled = pull_in_when_flat(one, two, &sorted_roads, results.intersection_id);
+        let (one, two) = pulled.as_ref().map(|(a, b)| (a, b)).unwrap_or((one, two));
 
         // Look for where the two road edges collide, closest to the intersection.
         if let Some((mut pt, _)) = one.pl.reversed().intersection(&two.pl.reversed()) {
@@ -128,6 +134,41 @@ pub fn trim_to_corners(
     }
 
     Ok(results)
+}
+
+/// Roads whose edges meet at less than this angle, in degrees, may overlap by `FLAT_OVERLAP` at the intersection, each edge
+/// giving half.
+const FLAT_ANGLE: f64 = 15.0;
+const FLAT_OVERLAP: Distance = Distance::const_meters(1.0);
+
+/// The two edges moved into their roads by half of `FLAT_OVERLAP`, when they collide at a flat angle and still do so moved.
+fn pull_in_when_flat(
+    one: &RoadEdge,
+    two: &RoadEdge,
+    roads: &[Road],
+    i: IntersectionID,
+) -> Option<(RoadEdge, RoadEdge)> {
+    let (pt, _) = one.pl.reversed().intersection(&two.pl.reversed())?;
+    let (_, angle1) = one.pl.dist_along_of_point(pt)?;
+    let (_, angle2) = two.pl.dist_along_of_point(pt)?;
+    if !angle1.approx_eq(angle2, FLAT_ANGLE) {
+        return None;
+    }
+    let pull = |edge: &RoadEdge| {
+        let road = roads.iter().find(|r| r.id == edge.road)?;
+        let width = road.half_width() - FLAT_OVERLAP / 2.0;
+        let pl = match edge._side {
+            DrivingSide::Left => road.center_line.shift_left(width),
+            DrivingSide::Right => road.center_line.shift_right(width),
+        }
+        .ok()?;
+        let mut edge = edge.clone();
+        edge.pl = if road.dst_i == i { pl } else { pl.reversed() };
+        Some(edge)
+    };
+    let (one, two) = (pull(one)?, pull(two)?);
+    one.pl.reversed().intersection(&two.pl.reversed())?;
+    Some((one, two))
 }
 
 // A PolyLine could hit an InfiniteLine at multiple points. Return all of those points.

@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
-use geom::{PolyLine, Pt2D};
+use geom::{Distance, PolyLine, Pt2D};
 
-use crate::{IntersectionID, RoadID, StreetNetwork};
+use crate::{IntersectionID, RoadID, StopLine, StreetNetwork};
 
 impl StreetNetwork {
     /// Delete an intersection with exactly two roads. Turn the two roads into one. It's the
@@ -42,6 +42,43 @@ impl StreetNetwork {
         // Remember the merge
         keep_road.osm_ids.extend(destroy_road.osm_ids);
 
+        // The stop lines nearest the new road's ends stay, at their distance along the new road
+        {
+            let keep_length = keep_road.reference_line.length();
+            let destroy_length = destroy_road.reference_line.length();
+            let destroy_first =
+                keep_road.src_i == destroy_road.dst_i || keep_road.src_i == destroy_road.src_i;
+            let same_direction =
+                keep_road.dst_i == destroy_road.src_i || keep_road.src_i == destroy_road.dst_i;
+            let shifted = |line: &StopLine, by: &dyn Fn(Distance) -> Distance| StopLine {
+                vehicle_distance: line.vehicle_distance.map(by),
+                bike_distance: line.bike_distance.map(by),
+                interruption: line.interruption,
+            };
+            let destroy_before = if destroy_first { Distance::ZERO } else { keep_length };
+            let along = |d: Distance| {
+                destroy_before + if same_direction { d } else { destroy_length - d }
+            };
+            let (mut start, mut end) = (
+                shifted(&destroy_road.stop_line_start, &along),
+                shifted(&destroy_road.stop_line_end, &along),
+            );
+            if !same_direction {
+                std::mem::swap(&mut start, &mut end);
+            }
+            let keep_before = if destroy_first { destroy_length } else { Distance::ZERO };
+            let keep_start = shifted(&keep_road.stop_line_start, &|d| keep_before + d);
+            let keep_end = shifted(&keep_road.stop_line_end, &|d| keep_before + d);
+            let or = |a: StopLine, b: StopLine| {
+                if a.vehicle_distance.is_some() || a.bike_distance.is_some() { a } else { b }
+            };
+            (keep_road.stop_line_start, keep_road.stop_line_end) = if destroy_first {
+                (or(start, keep_start), or(keep_end, end))
+            } else {
+                (or(keep_start, start), or(end, keep_end))
+            };
+        }
+
         // There are 4 cases, easy to understand on paper. Preserve the original direction of
         // keep_r. Work with points, not PolyLine::extend. We want to RDP simplify before
         // finalizing.
@@ -68,9 +105,9 @@ impl StreetNetwork {
         };
         // Sanity check
         assert!(i != new_src_i && i != new_dst_i);
-        // Simplify curves and dedupe points. The epsilon was tuned for only one location that was
-        // breaking
-        let epsilon = 1.0;
+        // Dedupe points, and drop what a straight line does as well. More would flatten curves into
+        // straight pieces with visible kinks between them.
+        let epsilon = 0.05;
         keep_road.reference_line = PolyLine::must_new(Pt2D::simplify_rdp(new_pts, epsilon));
         keep_road.update_center_line(self.config.driving_side);
 
