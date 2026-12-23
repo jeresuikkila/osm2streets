@@ -68,9 +68,9 @@ impl StreetNetwork {
         };
         // Sanity check
         assert!(i != new_src_i && i != new_dst_i);
-        // Simplify curves and dedupe points. The epsilon was tuned for only one location that was
-        // breaking
-        let epsilon = 1.0;
+        // Dedupe points, and drop what a straight line does as well. More would flatten curves into
+        // straight pieces with visible kinks between them.
+        let epsilon = 0.05;
         keep_road.reference_line = PolyLine::must_new(Pt2D::simplify_rdp(new_pts, epsilon));
         keep_road.update_center_line(self.config.driving_side);
 

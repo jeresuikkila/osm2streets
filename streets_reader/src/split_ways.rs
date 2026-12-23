@@ -335,12 +335,27 @@ fn simplify_linestring(pts: Vec<Pt2D>) -> Vec<Pt2D> {
     // together, actually break PolyLine shifting:
     // https://github.com/a-b-street/abstreet/issues/833
     //
-    // The epsilon is in units of meters; points closer than this will get simplified. 0.1 is too
-    // loose -- a curve with too many points was still broken, but 1.0 was too aggressive -- curves
-    // got noticeably flattened. At 0.5, some intersetion polygons get a bit worse, but only in
-    // places where they were already pretty broken.
-    let epsilon = 0.5;
-    Pt2D::simplify_rdp(pts, epsilon)
+    // The epsilon is in units of meters; a line may move this far from where it was. This used to be 0.5, which
+    // flattened every gentle curve into straight pieces with a visible kink between them. What breaks shifting is
+    // points close together, so those are thinned out on their own.
+    let epsilon = 0.05;
+    Pt2D::simplify_rdp(spread_out(pts, 1.0), epsilon)
+}
+
+/// The line without the interior points less than `least` meters from the point kept before them, or from the end.
+fn spread_out(pts: Vec<Pt2D>, least: f64) -> Vec<Pt2D> {
+    let Some(end) = pts.last().copied() else {
+        return pts;
+    };
+    let near = |a: Pt2D, b: Pt2D| (a.x() - b.x()).hypot(a.y() - b.y()) < least;
+    let last = pts.len() - 1;
+    let mut out: Vec<Pt2D> = Vec::with_capacity(pts.len());
+    for (i, p) in pts.into_iter().enumerate() {
+        if i == 0 || i == last || !near(p, out[out.len() - 1]) && !near(p, end) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// A map's entries ordered by position (x, then y), for a deterministic iteration order.
