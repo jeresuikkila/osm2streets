@@ -6,6 +6,8 @@ use super::Results;
 use crate::{InputRoad, IntersectionID, RoadID};
 
 const MERGE_POINT_LENGTH: Distance = Distance::const_meters(5.0);
+// The thick road a ramp runs into keeps at least this much, if it's long enough
+const THICK_LENGTH_LEFT: Distance = Distance::const_meters(8.0);
 
 // The normal generalized_trim_back approach produces huge intersections when 3 roads meet at
 // certain angles. It usually happens for highway on/off ramps. Try something different here. In
@@ -116,6 +118,28 @@ pub(crate) fn on_off_ramp(
     {
         // Trim the thin
         let (mut trimmed_thin, mut trimmed_thick, thick_id) = best_hit?;
+        // A short thick road (lanes change just before the ramp) would be used up, and its two
+        // intersections merge into one box as long as the road. Leave it some length and let the
+        // thin run into its side there.
+        let thick = if thick1.id == thick_id { &thick1 } else { &thick2 };
+        if trimmed_thick.length() < THICK_LENGTH_LEFT
+            && thick.center.length() > THICK_LENGTH_LEFT + 2.0 * MERGE_POINT_LENGTH
+        {
+            let longer = thick.center.exact_slice(Distance::ZERO, THICK_LENGTH_LEFT);
+            let perp = InfiniteLine::from_pt_angle(
+                longer.last_pt(),
+                longer.last_line().angle().rotate_degs(90.0),
+            );
+            if let Some(pl) = thin
+                .center
+                .reversed()
+                .intersection_infinite(&perp)
+                .and_then(|trim_to| thin.center.get_slice_ending_at(trim_to))
+            {
+                trimmed_thin = pl;
+                trimmed_thick = longer;
+            }
+        }
         if thin.dst_i != results.intersection_id {
             trimmed_thin = trimmed_thin.reversed();
         }

@@ -596,9 +596,11 @@ fn draw_stop_lines(
     } else {
         &road.stop_line_start
     };
+    // The distances are along the road before it was trimmed, the lane starts where it was trimmed to
+    let along_lane = |dist: Option<Distance>| dist.map(|d| d - road.trim_start);
 
     // The vehicle line
-    if let Some(dist) = stop_line.vehicle_distance {
+    if let Some(dist) = along_lane(stop_line.vehicle_distance) {
         if let Ok((pt, angle)) = center.dist_along(dist) {
             results.push((
                 Line::must_new(
@@ -611,7 +613,7 @@ fn draw_stop_lines(
         }
     }
 
-    if let Some(dist) = stop_line.bike_distance {
+    if let Some(dist) = along_lane(stop_line.bike_distance) {
         if let Ok((pt, angle)) = center.dist_along(dist) {
             results.push((
                 Line::must_new(
