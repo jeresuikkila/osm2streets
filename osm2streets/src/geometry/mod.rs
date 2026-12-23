@@ -220,6 +220,17 @@ fn polygon_from_corners(
                     }
                 }
 
+                // Roads that part at a flat angle still overlap a little where they are trimmed (see
+                // `general_case::trim_to_corners`): the collision is out on the roads, not a corner of the intersection.
+                let out_on = |pl: &PolyLine| {
+                    pl.dist_along_of_point(corner)
+                        .map(|(dist, _)| dist < pl.length() - Distance::meters(0.5))
+                        .unwrap_or(false)
+                };
+                if out_on(&one.pl) && out_on(&two.pl) {
+                    continue;
+                }
+
                 endpts.push(corner);
             }
         }
