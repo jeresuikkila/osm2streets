@@ -48,11 +48,14 @@
     <h1>osm2streets Street Explorer</h1>
     <AppSwitcher />
     <p>
-      Understanding OSM streets &amp; intersections with
-      <a href="https://github.com/a-b-street/osm2streets" target="_blank"
+      Understanding OSM streets, railways &amp; intersections with
+      <a href="https://github.com/jeresuikkila/osm2streets" target="_blank"
         >osm2streets</a
       >
-      and <a href="https://gitlab.com/LeLuxNet/Muv" target="_blank">Muv</a>.
+      (forked from
+      <a href="https://github.com/a-b-street/osm2streets" target="_blank"
+        >A/B Street</a
+      >) and <a href="https://gitlab.com/LeLuxNet/Muv" target="_blank">Muv</a>.
     </p>
 
     <hr />

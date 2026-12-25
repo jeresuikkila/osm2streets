@@ -22,6 +22,7 @@
 
   $: if (loaded) {
     mapStore.set(map);
+    (window as any).__osm2streetsMap = map;
   }
 </script>
 

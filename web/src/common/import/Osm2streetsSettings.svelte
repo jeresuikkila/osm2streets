@@ -12,6 +12,7 @@
     include_subways: false,
     include_other_railways: true,
     include_underground_railways: false,
+    tidy_seam_polygons: true,
   };
 
   let date_time: string;
@@ -65,6 +66,11 @@
   <label>
     <input type="checkbox" bind:checked={settings.inferred_kerbs} />
     Infer kerbs
+  </label>
+
+  <label>
+    <input type="checkbox" bind:checked={settings.tidy_seam_polygons} />
+    Mitre 2-road seam bends &amp; sidewalks
   </label>
 
   <div>

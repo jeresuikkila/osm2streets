@@ -1,17 +1,32 @@
 # Working on osm2streets
 
-Come hang out at <https://github.com/a-b-street/osm2streets> to ask questions and improve these docs.
+Open an issue or pull request at <https://github.com/jeresuikkila/osm2streets> (or check upstream <https://github.com/a-b-street/osm2streets> for original architecture background).
 
-Read [how it works](docs/how_it_works.md)
+Read [how it works](docs/how_it_works.md).
 
 ## Pre-requisites
 
-- latest stable Rust
-- [wasm-pack](https://github.com/rustwasm/wasm-pack)
-- NodeJS and npm tool
+- Rust `1.85+` (Edition 2024) with target `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`)
+- [wasm-pack](https://rustwasm.github.io/wasm-pack/)
+- Node.js `20+` and `npm`
 
-## Tests
+## Running tests & benchmarks
 
-See the `tests` crate [(docs)](tests/README.md) for a collection of interesting example scenarios.
+```bash
+# Run unit and 32 golden OSM network tests
+cargo test --release -p osm2lanes -p osm2streets -p tests
 
-See the [web app](web/README.md) for a test browsing interface.
+# Run the railway LOD & serialization benchmark suite
+cargo run --release -p tests --example eval_railways
+```
+
+## Running StreetExplorer locally
+
+```bash
+cd web
+npm ci
+npm run wasm
+npm run dev
+```
+
+See the [`tests`](tests/) crate for representative OSM test scenarios and [`web/README.md`](web/README.md) for details on the web app.

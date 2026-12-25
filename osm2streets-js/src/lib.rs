@@ -9,8 +9,8 @@ use wasm_bindgen::prelude::*;
 
 use osm2streets::{
     osm, CartographicPattern, DebugStreets, DrivingSide, Filter, IntersectionID, LaneID, MapConfig,
-    Placement, RailwayLod, RailwayRenderOptions, RailwayStyle, RoadID, RoadSideID, SideOfRoad,
-    Sidepath, StreetNetwork, Transformation,
+    MarkingStyle, Placement, RailwayLod, RailwayRenderOptions, RailwayStyle, RoadID, RoadSideID,
+    SideOfRoad, Sidepath, StreetNetwork, Transformation,
 };
 
 static SETUP_LOGGER: Once = Once::new();
@@ -38,12 +38,15 @@ pub struct ImportOptions {
     include_other_railways: bool,
     #[serde(default = "default_true")]
     include_underground_railways: bool,
+    #[serde(default)]
+    tidy_seam_polygons: bool,
 }
 
 #[wasm_bindgen]
 pub struct JsStreetNetwork {
     inner: StreetNetwork,
     ways: BTreeMap<osm::WayID, streets_reader::osm_reader::Way>,
+    seam_sidewalks: Vec<(RoadID, Polygon)>,
 }
 
 #[wasm_bindgen]
@@ -114,9 +117,16 @@ impl JsStreetNetwork {
             street_network.apply_transformations(transformations, &mut timer);
         }
 
+        let seam_sidewalks = if input.tidy_seam_polygons {
+            street_network.tidy_seam_polygons()
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             inner: street_network,
             ways: doc.ways,
+            seam_sidewalks,
         })
     }
     #[wasm_bindgen(js_name = toGeojsonPlain)]
@@ -126,7 +136,13 @@ impl JsStreetNetwork {
 
     #[wasm_bindgen(js_name = toLanePolygonsGeojson)]
     pub fn to_lane_polygons_geojson(&self) -> String {
-        self.inner.to_lane_polygons_geojson(&Filter::All).unwrap()
+        if self.seam_sidewalks.is_empty() {
+            self.inner.to_lane_polygons_geojson(&Filter::All).unwrap()
+        } else {
+            self.inner
+                .to_lane_polygons_geojson_with_sidewalks(&Filter::All, &self.seam_sidewalks)
+                .unwrap()
+        }
     }
 
     #[wasm_bindgen(js_name = toLaneMarkingsGeojson)]
@@ -134,11 +150,31 @@ impl JsStreetNetwork {
         self.inner.to_lane_markings_geojson(&Filter::All).unwrap()
     }
 
+    #[wasm_bindgen(js_name = toLaneMarkingsGeojsonStyled)]
+    pub fn to_lane_markings_geojson_styled(&self, style: JsValue) -> Result<String, JsValue> {
+        let style = parse_marking_style(style)?;
+        self.inner
+            .to_lane_markings_geojson_styled(&Filter::All, &style)
+            .map_err(err_to_js)
+    }
+
     #[wasm_bindgen(js_name = toIntersectionMarkingsGeojson)]
     pub fn to_intersection_markings_geojson(&self) -> String {
         self.inner
             .to_intersection_markings_geojson(&Filter::All)
             .unwrap()
+    }
+
+    #[wasm_bindgen(js_name = toIntersectionMarkingsGeojsonStyled)]
+    pub fn to_intersection_markings_geojson_styled(
+        &self,
+        style: JsValue,
+        connect_seams: bool,
+    ) -> Result<String, JsValue> {
+        let style = parse_marking_style(style)?;
+        self.inner
+            .to_intersection_markings_geojson_styled(&Filter::All, &style, connect_seams)
+            .map_err(err_to_js)
     }
 
     #[wasm_bindgen(js_name = toRailwaysGeojson)]
@@ -152,6 +188,33 @@ impl JsStreetNetwork {
             .to_railways_geojson(&Filter::All, &opts)
             .map_err(err_to_js)
     }
+}
+
+fn parse_marking_style(style: JsValue) -> Result<MarkingStyle, JsValue> {
+    if style.is_undefined() || style.is_null() {
+        return Ok(MarkingStyle::default());
+    }
+    if let Some(preset) = style.as_string() {
+        return marking_style_preset(&preset);
+    }
+    serde_wasm_bindgen::from_value(style).map_err(Into::into)
+}
+
+fn marking_style_preset(preset: &str) -> Result<MarkingStyle, JsValue> {
+    match preset.to_ascii_lowercase().as_str() {
+        "classic" | "default" => Ok(MarkingStyle::default()),
+        "us" | "us_mutcd" | "mutcd" | "north_america" => Ok(MarkingStyle::us_mutcd()),
+        "eu" | "europe" | "european" | "vienna" => Ok(MarkingStyle::european()),
+        other => Err(JsValue::from_str(&format!(
+            "Unknown MarkingStyle preset = {other} (expected classic, us_mutcd, or european)"
+        ))),
+    }
+}
+
+#[wasm_bindgen(js_name = markingStyleForPreset)]
+pub fn marking_style_for_preset(preset: &str) -> Result<JsValue, JsValue> {
+    let style = marking_style_preset(preset)?;
+    serde_wasm_bindgen::to_value(&style).map_err(err_to_js)
 }
 
 fn parse_railway_lod(lod: &str) -> Result<RailwayLod, JsValue> {
@@ -442,6 +505,7 @@ impl JsDebugStreets {
         JsValue::from(JsStreetNetwork {
             inner: self.inner.streets.clone(),
             ways: BTreeMap::new(),
+            seam_sidewalks: Vec::new(),
         })
     }
 
