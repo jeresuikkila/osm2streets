@@ -16,7 +16,7 @@ OpenStreetMap (OSM) captures rich street and rail tags, but turning raw ways and
 
 ![osm2streets live style & CloseUp3D extrusion walkthrough](docs/showcase/demo_showcase.gif)
 
-> **Full-resolution MP4 promo clip:** [`docs/showcase/demo_showcase.mp4`](docs/showcase/demo_showcase.mp4)
+> **Full-resolution MP4 promo clips:** [`docs/showcase/demo_showcase.mp4`](docs/showcase/demo_showcase.mp4) (16:9 widescreen) · [`docs/showcase/demo_showcase_vertical.mp4`](docs/showcase/demo_showcase_vertical.mp4) (9:16 vertical for Shorts / Reels / TikTok)
 
 1. Open **[StreetExplorer](https://jeresuikkila.github.io/osm2streets/)** (or run `cd web && npm run dev` locally).
 2. Pick one of the **30 built-in test areas** (such as `tempe_light_rail`, `seattle_triangle`, `manhattan_bus_loop`, `leeds_cycleway`, or `i5_exit_ramp`) — or pan anywhere in the world and click **Import current view**.
