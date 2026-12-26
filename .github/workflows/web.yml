@@ -1,43 +1,65 @@
-name: Deploy web
+name: CI & Deploy Web
 
 on:
   push:
     branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  test:
+    name: Rust tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (1.85+ for Edition 2024)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit & golden geometry tests
+        run: cargo test --release -p osm2lanes -p osm2streets -p tests
+
+  web:
+    name: Build & deploy StreetExplorer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@v0.3.0
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
 
-      - name: Install node
-        uses: actions/setup-node@v3
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: 18.x
-          cache: 'npm'
+          node-version: 22
+          cache: "npm"
           cache-dependency-path: web/package-lock.json
 
-      - name: Cache WASM build
-        uses: actions/cache@v3
-        with:
-          path: target
-          key: doesnt-matter-share-everything
-
-      - name: Build web app
+      - name: Build WASM & StreetExplorer web app
         run: |
           cd web
           npm ci
-          npm run build --if-present
+          npm run build
+          npm run check
+          ln -sf assets/osm2streets_js_bg.wasm dist/
 
-          # TODO Vite suddenly broke and I have no idea why. Hack around it.
-          # new URL('backend_bg.wasm', import.meta.url) doesn't exist at build time, it will remain unchanged to be resolved at runtime
-          ln -s assets/osm2streets_js_bg.wasm dist/
-
-      - name: Publish
-        uses: peaceiris/actions-gh-pages@v3
+      - name: Publish to gh-pages
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./web/dist/

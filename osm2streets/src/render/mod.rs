@@ -126,6 +126,29 @@ impl StreetNetwork {
         serialize_features(self.lane_polygon_features(filter)?)
     }
 
+    /// Generates lane polygons plus any extra seam sidewalk bend wedges returned by [`Self::tidy_seam_polygons`].
+    pub fn to_lane_polygons_geojson_with_sidewalks(
+        &self,
+        filter: &Filter,
+        extra_sidewalks: &[(RoadID, Polygon)],
+    ) -> Result<String> {
+        let mut features = self.lane_polygon_features(filter)?;
+        for (road_id, poly) in extra_sidewalks {
+            let mut f = Feature::from(poly.to_geojson(Some(&self.gps_bounds)));
+            f.set_property("type", "Sidewalk");
+            f.set_property("road", road_id.0);
+            if let Some(road) = self.roads.get(road_id) {
+                f.set_property("layer", road.layer);
+                f.set_property(
+                    "osm_way_ids",
+                    Value::Array(road.osm_ids.iter().map(|id| id.0.into()).collect()),
+                );
+            }
+            features.push(f);
+        }
+        serialize_features(features)
+    }
+
     /// The features of [`Self::to_lane_polygons_geojson`].
     pub fn lane_polygon_features(&self, filter: &Filter) -> Result<Vec<Feature>> {
         let mut features = Vec::new();

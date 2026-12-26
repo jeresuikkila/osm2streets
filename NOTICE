@@ -1,0 +1,32 @@
+osm2streets
+Copyright 2022-2025 A/B Street (Dustin Carlino and osm2streets contributors)
+Copyright 2026 Jere Suikkila
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+This project is a fork and derivative work of a-b-street/osm2streets
+(https://github.com/a-b-street/osm2streets), originally created as part of the
+A/B Street project by Dustin Carlino and contributors under the Apache License 2.0.
+
+Major modifications and additions in jeresuikkila/osm2streets (2026) include:
+- Panic-free city-scale geometry construction (`try_make_polygons`, `RoadEdge::try_calculate`),
+  deterministic stop-line ordering, direct `Vec<Feature>` rendering APIs, and road/intersection/layer
+  IDs on all lane and intersection markings.
+- Configurable street paint (`MarkingStyle`, `us_mutcd()`, `european()`), curved multi-headed
+  stop-line turn arrows, two-road seam line connection (`connect_seams`), mitred seam bend &
+  sidewalk geometry (`tidy_seam_polygons`), 5 cm curve preservation, and ramp/stop-line fixes.
+- Pre-import OSM tag and whole-document hooks in `streets_reader`.
+- Full railway and streetcar extraction (`RailwayInfo`), multi-style 2D/3D rendering
+  (`Realistic`, `Cartographic`, `TransitMap`), 4 LOD tiers including `CloseUp3D` third-person
+  3D world geometry (catenary, viaducts, switches, crossings, boarding platforms, and canopies),
+  compact division-free GeoJSON serialization, and interactive StreetExplorer controls.
+
+Third-party notices:
+- Lane tag parsing uses `muv-osm` (https://gitlab.com/LeLuxNet/Muv), licensed under the
+  Mozilla Public License 2.0 (MPL-2.0).
+- Example test fixtures in `tests/src/` contain OpenStreetMap extracts:
+  © OpenStreetMap contributors (https://www.openstreetmap.org/copyright), available under ODbL.

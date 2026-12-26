@@ -6,6 +6,6 @@ export interface OsmSelection {
   // "none" for boundaries from Overpass
   // TODO Ideally undefined for that, but then binding to a <select> is hard
   testCase: string;
-  boundaryGj: Feature<Polygon>;
+  boundaryGj: Feature<Polygon> | null;
   osmXml: string;
 }
