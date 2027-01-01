@@ -1,6 +1,7 @@
 use anyhow::Result;
 use geojson::Feature;
 use geom::{Angle, ArrowCap, Distance, Line, PolyLine, Polygon, Pt2D, Ring};
+use serde::{Deserialize, Serialize};
 
 use super::{serialize_features, Filter};
 use crate::{
@@ -9,7 +10,8 @@ use crate::{
 use osm2lanes::TurnDirection;
 
 /// How lane markings look. `Default` is osm2streets' classic look; every length is in metres.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MarkingStyle {
     /// Between lanes of opposite directions.
     pub centre_line: LineStyle,
@@ -22,7 +24,8 @@ pub struct MarkingStyle {
     pub stop_line_width: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LineStyle {
     pub pattern: LinePattern,
     pub width: f64,
@@ -32,7 +35,19 @@ pub struct LineStyle {
     pub spacing: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Default for LineStyle {
+    fn default() -> Self {
+        LineStyle {
+            pattern: LinePattern::Dashed,
+            width: 0.25,
+            dash: 1.0,
+            gap: 1.5,
+            spacing: 0.2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LinePattern {
     None,
     Solid,
@@ -44,7 +59,8 @@ pub enum LinePattern {
     DashedSolid,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ArrowStyle {
     pub placement: ArrowPlacement,
     /// `Interval`: an arrow every `interval`, none closer than `ends` to a lane's ends.
@@ -61,7 +77,22 @@ pub struct ArrowStyle {
     pub head_length: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Default for ArrowStyle {
+    fn default() -> Self {
+        ArrowStyle {
+            placement: ArrowPlacement::Interval,
+            interval: 20.0,
+            ends: 5.0,
+            length: 1.75,
+            solid: false,
+            stem_width: 0.0,
+            head_width: 0.0,
+            head_length: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArrowPlacement {
     None,
     /// Through arrows along every travel lane.
@@ -80,13 +111,7 @@ impl Default for MarkingStyle {
                 gap: 1.0,
                 spacing: 0.2,
             },
-            lane_separator: LineStyle {
-                pattern: LinePattern::Dashed,
-                width: 0.25,
-                dash: 1.0,
-                gap: 1.5,
-                spacing: 0.2,
-            },
+            lane_separator: LineStyle::default(),
             bus_lane_line: LineStyle {
                 pattern: LinePattern::None,
                 width: 0.2,
@@ -94,22 +119,91 @@ impl Default for MarkingStyle {
                 gap: 1.5,
                 spacing: 0.2,
             },
-            arrows: ArrowStyle {
-                placement: ArrowPlacement::Interval,
-                interval: 20.0,
-                ends: 5.0,
-                length: 1.75,
-                solid: false,
-                stem_width: 0.0,
-                head_width: 0.0,
-                head_length: 0.0,
-            },
+            arrows: ArrowStyle::default(),
             stop_line_width: 0.5,
         }
     }
 }
 
 impl MarkingStyle {
+    /// North American (MUTCD) street paint preset: double-solid centre line, 3 m / 9 m lane
+    /// dashes, solid bus lane separator, and curved painted multi-head turn arrows before stop lines.
+    pub fn us_mutcd() -> Self {
+        MarkingStyle {
+            centre_line: LineStyle {
+                pattern: LinePattern::DoubleSolid,
+                width: 0.15,
+                dash: 3.0,
+                gap: 9.0,
+                spacing: 0.15,
+            },
+            lane_separator: LineStyle {
+                pattern: LinePattern::Dashed,
+                width: 0.15,
+                dash: 3.0,
+                gap: 9.0,
+                spacing: 0.15,
+            },
+            bus_lane_line: LineStyle {
+                pattern: LinePattern::Solid,
+                width: 0.2,
+                dash: 1.0,
+                gap: 1.5,
+                spacing: 0.15,
+            },
+            arrows: ArrowStyle {
+                placement: ArrowPlacement::StopLine,
+                interval: 20.0,
+                ends: 5.0,
+                length: 3.0,
+                solid: true,
+                stem_width: 0.22,
+                head_width: 0.95,
+                head_length: 1.1,
+            },
+            stop_line_width: 0.5,
+        }
+    }
+
+    /// European (Vienna Convention) street paint preset: single solid centre line, 3 m / 6 m lane
+    /// dashes, wide solid bus lane line, and curved painted turn arrows before stop lines.
+    pub fn european() -> Self {
+        MarkingStyle {
+            centre_line: LineStyle {
+                pattern: LinePattern::Solid,
+                width: 0.15,
+                dash: 3.0,
+                gap: 6.0,
+                spacing: 0.15,
+            },
+            lane_separator: LineStyle {
+                pattern: LinePattern::Dashed,
+                width: 0.15,
+                dash: 3.0,
+                gap: 6.0,
+                spacing: 0.15,
+            },
+            bus_lane_line: LineStyle {
+                pattern: LinePattern::Solid,
+                width: 0.25,
+                dash: 1.0,
+                gap: 1.0,
+                spacing: 0.15,
+            },
+            arrows: ArrowStyle {
+                placement: ArrowPlacement::StopLine,
+                interval: 20.0,
+                ends: 5.0,
+                length: 3.5,
+                solid: true,
+                stem_width: 0.22,
+                head_width: 0.9,
+                head_length: 1.2,
+            },
+            stop_line_width: 0.5,
+        }
+    }
+
     /// The line between two lanes of the same direction, and its marking type.
     pub(crate) fn between(&self, a: LaneType, b: LaneType) -> Option<(&'static str, &LineStyle)> {
         match (a, b) {
@@ -173,6 +267,15 @@ impl StreetNetwork {
     /// Generate polygons representing lane markings, with a property indicating type.
     pub fn to_lane_markings_geojson(&self, filter: &Filter) -> Result<String> {
         serialize_features(self.lane_marking_features(filter)?)
+    }
+
+    /// Generate GeoJSON polygons representing lane markings in a given [`MarkingStyle`].
+    pub fn to_lane_markings_geojson_styled(
+        &self,
+        filter: &Filter,
+        style: &MarkingStyle,
+    ) -> Result<String> {
+        serialize_features(self.lane_marking_features_styled(filter, style)?)
     }
 
     /// The features of [`Self::to_lane_markings_geojson`].

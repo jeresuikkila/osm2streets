@@ -12,6 +12,19 @@ impl StreetNetwork {
         serialize_features(self.intersection_marking_features(filter)?)
     }
 
+    pub fn to_intersection_markings_geojson_styled(
+        &self,
+        filter: &Filter,
+        style: &MarkingStyle,
+        connect_seams: bool,
+    ) -> Result<String> {
+        serialize_features(self.intersection_marking_features_styled(
+            filter,
+            style,
+            connect_seams,
+        )?)
+    }
+
     /// The features of [`Self::to_intersection_markings_geojson`].
     pub fn intersection_marking_features(&self, filter: &Filter) -> Result<Vec<Feature>> {
         self.intersection_marking_features_styled(filter, &MarkingStyle::default(), false)

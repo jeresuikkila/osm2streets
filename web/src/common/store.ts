@@ -20,9 +20,13 @@ export const hoveredLane: Writable<FeatureWithProps<Polygon> | null> =
 export const hoveredIntersection: Writable<FeatureWithProps<Polygon> | null> =
   writable(null);
 
+export type MarkingPreset = "us_mutcd" | "european" | "classic";
+
 export const maptilerApiKey = "MZEJTanw3WpxRvt7qDfo";
 export let basemap: Writable<string> = writable("dataviz");
 export let theme: Writable<"debug" | "realistic"> = writable("debug");
+export let markingPreset: Writable<MarkingPreset> = writable("us_mutcd");
+export let connectSeams: Writable<boolean> = writable(true);
 
 // TODO Need to unsubscribe
 // Unset when the network changes

@@ -50,10 +50,13 @@
     <AppSwitcher />
     <p>
       Improve OSM lane tagging with
-      <a href="https://github.com/a-b-street/osm2streets" target="_blank"
+      <a href="https://github.com/jeresuikkila/osm2streets" target="_blank"
         >osm2streets</a
       >
-      and <a href="https://gitlab.com/LeLuxNet/Muv" target="_blank">Muv</a>.
+      (forked from
+      <a href="https://github.com/a-b-street/osm2streets" target="_blank"
+        >A/B Street</a
+      >) and <a href="https://gitlab.com/LeLuxNet/Muv" target="_blank">Muv</a>.
     </p>
     <hr />
 

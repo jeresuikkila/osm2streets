@@ -30,12 +30,15 @@
 
     try {
       dispatch("loading", "Loading built-in boundary and OSM XML");
+      let boundaryGj = null;
       let polygonResp = await fetch(
         `${import.meta.env.BASE_URL}/tests/${testCase}/boundary.json`,
       );
-      let polygon = await polygonResp.json();
-      // Test input is always a FeatureCollection with one object. For uniformity...
-      let boundaryGj = polygon.features[0];
+      if (polygonResp.ok) {
+        let polygon = await polygonResp.json();
+        // Test input is always a FeatureCollection with one object. For uniformity...
+        boundaryGj = polygon.features[0];
+      }
 
       let osmResp = await fetch(
         `${import.meta.env.BASE_URL}/tests/${testCase}/input.osm`,

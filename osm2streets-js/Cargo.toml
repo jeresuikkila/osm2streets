@@ -2,12 +2,15 @@
 name = "osm2streets-js"
 version = "0.1.4"
 description = "Javascript API for osm2streets"
-repository = "https://github.com/a-b-street/osm2streets"
+repository = "https://github.com/jeresuikkila/osm2streets"
 license = "Apache-2.0"
 edition = "2024"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
 
 [dependencies]
 abstutil = { git = "https://github.com/a-b-street/abstreet" }

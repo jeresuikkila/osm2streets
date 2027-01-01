@@ -38,6 +38,10 @@
   };
 
   $: colors = $showingBundles ? bundleColors : blockColors;
+
+  function getProps(d: any): Record<string, any> {
+    return d?.properties ?? {};
+  }
 </script>
 
 <GeoJSON data={$blockGj} generateId>
@@ -51,7 +55,7 @@
     }}
   >
     <Popup openOn="hover" let:data>
-      <p>{data.properties.kind}</p>
+      <p>{getProps(data).kind ?? ""}</p>
     </Popup>
   </FillLayer>
 
@@ -69,7 +73,7 @@
     }}
   >
     <Popup openOn="hover" let:data>
-      <pre>{JSON.stringify(data.properties, null, "  ")}</pre>
+      <pre>{JSON.stringify(getProps(data), null, "  ")}</pre>
     </Popup>
   </LineLayer>
 </GeoJSON>

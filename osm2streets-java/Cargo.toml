@@ -1,6 +1,8 @@
 [package]
 name = "osm2streets-java"
 version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/jeresuikkila/osm2streets"
 edition = "2024"
 
 [lib]

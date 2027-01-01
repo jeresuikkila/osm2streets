@@ -1,7 +1,9 @@
 [package]
 name = "streets_reader"
 version = "0.1.0"
-authors = ["Dustin Carlino <dabreegster@gmail.com>"]
+authors = ["Dustin Carlino <dabreegster@gmail.com>", "Jere Suikkila"]
+license = "Apache-2.0"
+repository = "https://github.com/jeresuikkila/osm2streets"
 edition = "2024"
 
 [dependencies]

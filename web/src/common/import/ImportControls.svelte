@@ -30,6 +30,7 @@
     include_subways: boolean;
     include_other_railways: boolean;
     include_underground_railways: boolean;
+    tidy_seam_polygons: boolean;
   }
 
   type Imported =
@@ -37,7 +38,7 @@
     | { kind: "loading"; msg: string }
     | {
         kind: "done";
-        boundaryGj: Feature<Polygon>;
+        boundaryGj: Feature<Polygon> | null;
         osmXml: string;
         network: JsStreetNetwork;
       };
@@ -69,13 +70,13 @@
     window.history.pushState({}, "", url);
   }
 
-  function importNetwork(osmXml: string, boundaryGj: Feature<Polygon>) {
+  function importNetwork(osmXml: string, boundaryGj: Feature<Polygon> | null) {
     try {
       imported = { kind: "loading", msg: "Running osm2streets" };
       let network = new JsStreetNetwork(
         // TODO Can we avoid this?
         new Uint8Array(new TextEncoder().encode(osmXml)),
-        JSON.stringify(boundaryGj),
+        boundaryGj ? JSON.stringify(boundaryGj) : "",
         settings,
       );
       imported = {
@@ -88,6 +89,12 @@
       $importCounter++;
       networkStore.set(imported.network);
       boundaryGjStore.set(imported.boundaryGj);
+      if (!imported.boundaryGj && $map) {
+        let gj = JSON.parse(network.toGeojsonPlain());
+        if (gj.features.length > 0) {
+          $map.fitBounds(bbox(gj), { animate: false, padding: 10 });
+        }
+      }
     } catch (err: any) {
       window.alert(err.toString());
       imported = { kind: "nothing" };
@@ -103,14 +110,16 @@
   }
 
   function update() {
-    if (imported.kind === "done") {
+    if (imported.kind === "done" && imported.boundaryGj) {
       overpassSelector.importPolygon(imported.boundaryGj);
     }
   }
 
   function resetView() {
     if (imported.kind === "done") {
-      $map!.fitBounds(bbox(imported.boundaryGj), {
+      let target =
+        imported.boundaryGj ?? JSON.parse(imported.network.toGeojsonPlain());
+      $map!.fitBounds(bbox(target), {
         animate: false,
         padding: 10,
       });
