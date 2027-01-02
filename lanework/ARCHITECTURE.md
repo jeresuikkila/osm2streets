@@ -35,26 +35,48 @@ lanework/src/
     tags.ts       tag parsing helpers (lists "a|b|c", numbers with units, yes/no)
     lanes.ts      tags -> ordered lanes (the lane model), driving side aware
     lane-ops.ts   cross-section edits -> tag changes (add / remove a lane, cycle a lane's use, turn arrows, ...)
-    heights.ts    tags + topology -> a height per vertex (decks, ramps landing at junctions, tunnels)
+    heights.ts    tags -> a road's level: deck height, tunnel / covered, the junction index
+    elevation.ts  the vertical model: one continuous height profile per road (landings, approaches, pins, curves)
+    junction.ts   junction geometry: how far each arm is cut back, the corners, the surface between them
+    mesh.ts       a way's lanes, paint, arrows, deck, piers, embankment walls and ground shadow, cut at its junctions
     geometry.ts   local metre frame, polyline offsets with mitre joins, lane strips as 3D polygons
     topology.ts   shared-coordinate junctions (the extracts have no node ids on ways)
+    issues.ts     what is known to be wrong, with a place for each: crossings with no junction, tag errors, low
+                  clearance, steep runs, bridges without a layer, assumed lane counts
     validate.ts   tag consistency checks (lanes vs lanes:forward + lanes:backward, turn:lanes counts, ...)
     history.ts    edits as tag diffs per way: undo / redo, the change set, drafts
     export.ts     change set -> JOSM remote-control URLs, osmChange XML, JSON patch
     upload.ts     changeset tags and comment, the create / upload / close calls (fetch injected)
     streets-style.ts the shared street style (geometry + paint per render style), presets, merge / diff / validate
     outputs.ts    the street model as streets GeoJSON (the pipeline's schema), GLB and an SVG plan
+    project.ts    projects: statuses, summaries, limits, parseDraft / parseView (what a server stores), names
+    search.ts     street search: ways grouped into streets by name or ref, ranked, `w123` for one way
+  llm/          the assistant, without any SDK (`lanework/llm` is the server-safe side: protocol, rules, defs, fake)
+    protocol.ts   the wire shapes: one model request per step through the host's `StepTransport`
+    rules.ts      what the model is told (the system prompt); defs.ts the tools as the model sees them
+    tools.ts      the tools, run in the page on the engine; the context block of every message
+    agent.ts      the tool loop in the browser; fake.ts a scripted stand-in for tests and development
   data/
     source.ts     the DataSource interface; which z14 tiles cover a view
     geoparquet.ts GeoParquet extracts through any SQL runner (DuckDB-WASM in the browser, DuckDB in Node)
     wkb.ts        WKB -> coordinates (no spatial extension needed)
   render/
-    layers.ts     deck.gl layers and lane colours: lanes, decks, height stems, paint, tagged nodes, selection, hover
+    layers.ts     deck.gl layers and lane colours: lanes, junction surfaces, decks, piers, embankments, shadows, paint,
+                  arrows, tagged nodes, selection, hover, height pins
     color-by.ts   "colour roads by" modes and their legends (road class, lane count, speed, surface, level, tagging)
   ui/
     engine.ts       state outside React: tile loading (cached, ways deduplicated across tiles), meshes, live set, drafts
+                    (written to a `DraftStore`: this browser, or the open project)
+    projects.ts     the `ProjectStore` a host implements, `useProjectSync`: autosave, conflicts, copies, the camera
+    ProjectBar.tsx  the project in the top bar (name, save state, status), Share, the Projects dialog
+    icons.tsx       the editor's icons, drawn here (no icon package)
     LaneEditor.tsx  the whole editor as one React component (map, panels, keyboard)
     CrossSection.tsx the selected road's lanes, editable
+    ProfileEditor.tsx the selected road's vertical profile, editable: grades, crossings and their room, pins
+    JunctionPanel.tsx a junction: its arms, the turn arrows of every lane arriving, its height
+    HistoryPanel.tsx every step of the session, any one a click away
+    IssuesPanel.tsx  the problems by kind, the way to each, safe fixes, "not a problem"
+    AssistantPanel.tsx the chat: fixes in the area, each answer undone as a whole
     TagTable.tsx     every tag, editable
     ChangesPanel.tsx the change set, validation, export and upload
     RoadDetails.tsx  everything about a road or node: grouped tags with wiki links, geometry, junctions, nodes, OSM now
@@ -139,20 +161,92 @@ under a millisecond, on every keystroke, in a worker or the main thread, without
 better model of intersections and stays the reference (phase 3 runs it as an optional engine on the edited area);
 `lanes.ts` is a port of the parts that depend only on one way's tags, with tests from the same cases.
 
-## Heights (tags → metres)
+## Heights (tags → metres → a profile)
 
-`heights.ts` gives every vertex of every way a height, the same rules as the sisumaps streets pipeline
-(not in this repository) in reduced form:
+OSM says which level a road is on (`layer`, `bridge`, `tunnel`), never how it gets there. `elevation.ts` turns the
+levels into one continuous height profile per road, solved over everything connected to it:
 
-- A deck is `bridge=*` (any but `no`) or `layer > 0`: `layer × level_m` (6.5 m), at least one level for a bridge.
-- `tunnel=*` or `layer < 0`: drawn at the street level, translucent and dashed (it is under the ground), and `covered`.
-- A deck lands where it meets the street level: its height ramps from a junction with a street-level road at `grade`
-  (5 %), capped at the deck height, so a short bridge between two junctions forms an arch and a long viaduct a flat
-  deck with two ramps. Decks that meet decks of the same layer keep their height through the junction.
-- `incline` is shown on the cross-section and kept in the change set; it does not move vertices.
+- **One node, one height.** Roads that share a node share its height, so a ramp meets its motorway and a bridge its
+  approach without a step. Every way is resampled every 6 m (`densify`), so a long straight ramp still bends.
+- **A deck** is `bridge=*` (any but `no`) or `layer > 0`: `layer × level_m` (6.5 m), at least one level for a bridge.
+  `tunnel=*` or `layer < 0` stays at the street level, translucent and dashed, and `covered`.
+- **Landings.** A junction of three or more arms with a road on the ground holds everything at 0 m. Where a bridge
+  simply continues as a road (two arms: an abutment) it keeps its height, and the road beyond comes down as an
+  approach embankment at `grade` (5 %), at most `approachM` (400 m) away.
+- **Up, then down.** Heights are the highest each node must be (its own deck, or a higher deck near it less the grade
+  times the distance), then lowered to what every landing allows. A short bridge between two junctions is an arch, a
+  long viaduct a flat deck with two ramps, a low deck that joins a high one climbs to it.
+- **Pins.** A height pin (`HeightPin { way, lon, lat, z }`, on any sample) is met exactly; what is connected follows
+  at the grade. A pin that cannot be met at the grade (10 m up, 24 m from a junction) is still met: the run towards
+  the junction is straight and steep, and the profile says so in red (`maxGrade`, 8 %).
+- **Vertical curves.** Grade changes are rounded over a few samples (crests and sags), with landings and pins held;
+  where a road branches, the branch does not pull the road it leaves.
 
-The rules are a pure function of the tags and the junctions, so changing `layer` redraws the road and its ramps in
-the same frame. Explicit heights (`ele`, survey data, LiDAR decks) are a data-source concern for later.
+The solve is a pure function of tags, topology and pins over one connected cluster, so a `layer` change or a pin
+drag redraws the road, its ramps and their neighbours in the same frame (25-40 ms on the Brooklyn Bridge ramps in a
+software-rendered browser). Pins are Lanework's own: OSM has no tag for a profile, so they never go into an OSM
+upload; they travel in the JSON patch (`heights`) for the streets pipeline. Surveyed heights (`ele`, LiDAR decks)
+can enter the same way later, as pins from a data source.
+
+## Junctions
+
+`junction.ts` shapes the place where three or more arms meet. Arms are sorted around the node; between two
+neighbours the left kerb of one meets the right kerb of the next at a corner, and each arm is cut back to the
+farthest of its two corners (never more than 25 m or 45 % of the way to its next junction). `mesh.ts` builds every
+way in sections between those cuts, and the junction's surface is the ring through the sections' actual kerb ends
+and the corners, at the node's height. Arms leaving nearly together (a ramp peeling off, under 15 degrees) or nearly
+opposite have no corner and overlap as lanes do on a merge. Lanes get direction arrows, and their `turn:lanes`
+arrows where tagged.
+
+## Issues: the guide
+
+`issues.ts` lists what Lanework knows is wrong in the loaded roads, each with a place, so the editor can take the
+user there instead of waiting to be asked:
+
+| kind | level | what |
+| --- | --- | --- |
+| `crossing` | error | two roads cross on the same level and share no node: a bridge or tunnel is not tagged, or the junction node is missing |
+| `tags` | error / warning | `validate.ts`: lane counts that do not add up, `turn:lanes` with the wrong number of entries, ... |
+| `clearance` | warning | a deck with less than 4.5 m of room over the road it crosses (a ramp still coming down) |
+| `grade` | warning | a run steeper than 8 % made by a height pin |
+| `level` | info | a bridge or tunnel without a layer (safe fix: 1 / -1), or a layer with neither |
+| `lanes` | info | a major road with no `lanes` tag: the count drawn is a default |
+
+Two steps, because geometry never changes in the editor and tags change all the time: `crossingPairs` finds every
+pair of ways whose lines cross away from a shared node (a grid of 80 m cells, once per set of loaded ways), and
+`findIssues` reads the current tags and profiles (about 200 ms for the 16,000 roads around the Brooklyn Bridge in a
+software-rendered browser, run a quarter of a second after the last change, never per frame).
+
+In the editor: a ringed dot on the map for every problem, the count on the *Issues* button, *Take me there* on the
+empty panel, `N` / `Shift+N` for the next / previous one (the camera goes there and its roads are selected), the list
+by kind, one-click safe fixes (also all at once, as one step), and *Not a problem* (kept per browser and data build).
+*Around here* checks the loaded roads: the tiles around the view. *Whole area* (a source with `scan`, such as the
+GeoParquet one: one query on the extract for every way with lane, layer, bridge or tunnel tags and every major road,
+tags and a point only, no geometry) checks the tags of every road in the data: tag errors, levels, assumed lane
+counts (`scanFindings`, the same ids as around here), nearest the camera first, edited roads checked again on every
+change. Crossings, clearance and grades need the roads' shapes and stay in *Around here*; a fix is applied once its
+road has loaded.
+
+## The assistant
+
+A chat for signed-in users of a host that hands in model access (`LaneEditor`'s `assistant` prop: a `StepTransport`).
+It reads the roads and problems of the area in view and fixes them.
+
+- **The loop runs in the browser** (`llm/agent.ts`): one model request per step through the host, every tool call
+  executed in the page on the engine, the results sent back, at most 16 steps a turn. The host's server adds
+  `SYSTEM_RULES` and `TOOL_DEFS` itself (`lanework/llm`, no React or WebGL): the browser never chooses them.
+- **Tools** (`llm/tools.ts`): `list_issues`, `find_roads`, `get_road` (tags, lanes drawn, profile, what it meets and
+  crosses, its problems), `edit_tags`, `apply_fix` (the safe fixes), `set_height` / `remove_heights` (pins, also "at
+  the crossing with way X"), `show`. Every message starts with a context block: the view, the selection, the problems
+  in view.
+- **Edits are ordinary steps** of the edit session, labelled "Assistant: ...": undo, the change set, the draft and the
+  exports need nothing special, and *Undo these* takes back a whole answer. Nothing reaches OSM unless the user
+  exports or uploads the change set.
+- **Limits by design.** Only tags of how a road is laid out and which level it is on (`EDITABLE` in `tools.ts`;
+  never `highway`, `name`, `ref`); no geometry. The rules tell the model not to invent what tags cannot say (a lane
+  count, which road goes over): it leaves those and says what to check.
+- `fake.ts` answers from a script through the same tools, so tests (`test/assistant.test.ts`) and a host's
+  development mode run the whole loop without a key.
 
 ## Rendering (performance)
 
@@ -161,9 +255,11 @@ deck.gl interleaved in MapLibre (`MapboxOverlay`, `interleaved: true`), so roads
 
 - **Tiles are the unit of work.** The visible z14 tiles load in parallel (at most 4 queries at a time, the nearest
   first, aborted when the view leaves them), and each tile becomes its own set of layers: lanes as one
-  `SolidPolygonLayer` of 3D polygons (z per vertex, no extrusion), decks as an extruded layer, height stems and lane
-  lines as `PathLayer`s. Tessellation runs once per tile; moving the camera never rebuilds geometry.
-- **An edit touches one way, not a tile.** Edited ways and their junction neighbours (whose ramps may move) are
+  `SolidPolygonLayer` of 3D polygons (z per vertex, no extrusion), junction surfaces, deck slabs with their sides,
+  piers as extruded squares, embankment walls, soft ground shadows under raised roads, and lane lines as
+  `PathLayer`s. Tessellation runs once per tile; moving the camera never rebuilds geometry.
+- **An edit touches one cluster, not a tile.** Edited ways, their junction neighbours and every way whose profile
+  the edit moved (with the junctions between them) are
   hidden from their tile's layers by colour alone (only the colour attribute is re-uploaded) and drawn by a small
   `live` set from their current tags. Undo, redo and every key press rebuild a few polygons, not thousands
   (measured: under 1 ms per edit in Midtown).
@@ -180,8 +276,19 @@ deck.gl interleaved in MapLibre (`MapboxOverlay`, `interleaved: true`), so roads
 
 - **Camera.** MapLibre's: drag pans, right-drag (or Ctrl-drag) orbits and tilts, wheel zooms to the pointer. `F`
   frames the selection from 45 degrees. The view starts tilted at 50 degrees, so heights read immediately.
-- **Height cues.** Raised roads stand on vertical stems at their vertices and a deck slab under their lanes; the
-  shadow-free lane colours keep a deck readable against the street under it.
+- **Height cues.** A bridge is a slab on piers, an approach an embankment with earth sides, and every raised road
+  drops a soft shadow straight down, so what is above what reads from any angle.
+- **The Height tool** (`H`). Grab any road in the 3D view and pull: the point becomes a pin, the height shows at the
+  pointer, and everything connected follows live. One drag is one undo step. Pins are handles afterwards (drag
+  again, `Delete` removes).
+- **Profile.** The selected road's *Height* tab draws height against distance: the grade of every run, the roads it
+  crosses as bars with the room between them (red under 4.5 m), street junctions as squares, pins as handles. Drag
+  the line, or type a height. Hovering it marks the point on the map.
+- **Junctions.** Click where roads meet: the arms in order, every lane arriving with its turn arrow (click cycles
+  it, written to `turn:lanes`), and the junction's height as one pin for all its roads.
+- **History.** Every step of the session by name; click one to go back or forward to it.
+- **Phone.** Under 720 px the panels are one bottom sheet (drag handle, map padded so the selection stays in view),
+  the tools sit first in the bar, and pulls work by touch.
 - **Picking.** Hover highlights the road under the pointer and names it; click selects; Shift-click adds to the
   selection (bulk edits apply to every selected road). `Esc` clears.
 - **Cross-section.** The selected road drawn as lanes across, left to right along its direction, with an arrow per
@@ -193,6 +300,32 @@ deck.gl interleaved in MapLibre (`MapboxOverlay`, `interleaved: true`), so roads
   model is a view of the tags, never a second copy.
 - **Validation as you go.** Inconsistent tags (lane counts that do not add up, `turn:lanes` with the wrong number of
   entries, a bridge with a negative layer) show on the road in the map and in the changes panel.
+
+## Projects
+
+Work is kept as a **project**: a name, a place, a status (*Draft*, *Ready for review*, *Sent to OSM*, *In our
+streets*), the draft (`Draft`: the tag diffs per way and the height pins), the camera and notes. The package defines
+what a project is and how the editor keeps it in sync; the host stores it (`ProjectStore`: list, get, create, save
+from a base version, remove, link) and passes `projects` to `LaneEditor`.
+
+- **Scratch first.** With no project open, edits go to this browser's storage (as before) and the top bar says
+  *Not saved*. *Share › Save project* creates the project from the work on screen, with no reload and the undo
+  history kept.
+- **Autosave.** 1.2 s after a change the draft is saved; the camera goes with the next save, or when the tab is
+  hidden. Every save names the version it started from; when the project was saved elsewhere meanwhile the editor
+  says so and offers *Load the saved version* or *Keep mine*.
+- **Sharing.** A project's link opens it for anyone the host lets in. Only its maker saves it; anyone else edits a
+  copy in their tab (*Your copy*) and *Save a copy* makes it theirs.
+- **Opening another.** The Projects dialog lists every project (this place or everywhere, filtered by name or
+  person), opens one, starts a new one, and deletes your own. Opening swaps the draft on screen
+  (`EditorEngine.setDraftStore`) with no undo back into the previous project.
+- **Servers check drafts.** `parseDraft` rebuilds a draft from untrusted JSON (limits in `PROJECT_LIMITS`), so a
+  stored row only ever holds what the editor understands.
+
+The sisumaps host keeps projects in D1 (`apps/web/src/lib/lanework/projects.server.ts`, `/api/lanework/projects`). Its
+streets build takes every project marked ready, sent or applied as a JSON patch (`draftPatch`): the tags go into the OSM
+extract before osm2streets, the pins become road profiles, so the city map shows the edits before they are in OSM
+(in the sisumaps repository).
 
 ## Edits and export
 
@@ -208,7 +341,8 @@ Exports:
 2. **osmChange (`.osc`).** The current version and node list of each way from the OSM API (`/api/0.6/ways?ways=...`),
    our tags applied, written as `<modify>`: loads into JOSM or any OSM tool, and refuses ways whose current tags
    changed under us since the extract (a conflict, listed).
-3. **JSON patch.** `{ source, build, ways: [{ id, set, remove }] }`, for pipelines (the sisumaps streets pipeline can
+3. **JSON patch.** `{ format: "lanework-patch", version, source, created, ways: [{ id, set, remove }] }`, and from
+   version 2 `heights: [{ way, lon, lat, z }]` (the height pins: metres above the street at a point on a way), for pipelines (the sisumaps streets pipeline can
    take it as an overlay before osm2streets runs, so the city map shows edits before they are in OSM).
 
 ## Street style and outputs
@@ -271,6 +405,11 @@ The change set can go straight to the OSM API (0.6) from the browser; there is n
   a person can review (the panel shows every way) and recommends JOSM for anything larger. No automated or bulk
   uploads: those follow the OSM Automated Edits code of conduct, which this tool is not for.
 
+- **Uploads stay in the project.** An uploaded way leaves the change set, but the draft keeps a record of every
+  upload (`Draft.sent`: changeset, time, each way's diff; listed under *Sent to OSM* with links to the changesets).
+  `draftPatch` puts those diffs first, under the edits made since, so a host whose data is days behind OSM still
+  draws them. Uploading from a project of yours that was a draft or ready marks it *Sent to OSM*.
+
 Not yet: splitting a way where its lanes change (geometry edits), editing nodes (crossings, signals), uploading to a
 changeset left open across sessions, and a side-by-side conflict view (JOSM does that today).
 
@@ -278,12 +417,16 @@ changeset left open across sessions, and a side-by-side conflict view (JOSM does
 
 1. **Done.** Core (lanes, heights, validation, history, export) with tests, GeoParquet source, tile loader, the
    deck.gl layers, the editor component, the sisumaps host page `/tools/lanes`.
-2. **Speed and polish.** Lane building in a Web Worker (core is already DOM-free), `bench/`, turn arrows painted on
-   the lanes, multi-select bulk ops, drafts shared per account (host-side storage), the streets pipeline taking the
-   JSON patch.
-3. **Fidelity.** osm2streets (`osm2streets-js`, WebAssembly) as an optional engine for the selected area: real
+2. **Done (2027 upgrade).** The vertical model, junction geometry, the Height tool, profile, junction panel and
+   history, the phone layout, the issues guide and the assistant.
+3. **Product (in progress).** Projects with autosave, share links and statuses (done), the new shell: one top bar
+   (project, street search, undo, Issues, Assistant, Share, Review) and a tool rail (done), street search (done),
+   multi-select bulk ops (done). The streets pipeline takes ready projects' JSON patches (done; the PC's next streets
+   build draws them). Uploads to OSM from a project (done: kept as `Draft.sent`, the project marked sent; live once the host registers its
+   OAuth app). Issues over the whole area from the extract (done). Next: lane building in a Web Worker, `bench/`.
+4. **Fidelity.** osm2streets (`osm2streets-js`, WebAssembly) as an optional engine for the selected area: real
    intersections and the city map's exact geometry, side by side with the live lane model.
-4. **Open source.** In the osm2streets repository (done), an npm package, a standalone demo
+5. **Open source.** In the osm2streets repository (done), an npm package, a standalone demo
    page with the OSM API source (live data, and the dev server for upload tests).
 
 ## Licence

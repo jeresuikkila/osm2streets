@@ -1,16 +1,18 @@
 // Outputs of the street model as drawn (edits included), in the current street style: the area in view or the
 // selection, as streets GeoJSON (the streets pipeline's schema), GLB or an SVG plan.
 import { useState } from "react";
-import type { WayMesh } from "../core/mesh";
+import type { JunctionMesh, WayMesh } from "../core/mesh";
 import { outputPolys, streetsGeoJson, streetsGlb, streetsSvg } from "../core/outputs";
 import type { RenderStyle, StreetStyle } from "../core/streets-style";
 import type { Tags } from "../core/types";
 import { download } from "./download";
 
-export function ExportPanel({ view, selection, tagsOf, style, render, sourceId, edited }: {
+export function ExportPanel({ view, selection, junctions, tagsOf, style, render, sourceId, edited }: {
   /** meshes in the view, and of the selection */
   view: () => WayMesh[];
   selection: () => WayMesh[];
+  /** junction surfaces in the view (they go with the view, not with a selection) */
+  junctions?: () => JunctionMesh[];
   tagsOf: (id: number) => Tags | undefined;
   style: StreetStyle;
   render: RenderStyle;
@@ -26,7 +28,7 @@ export function ExportPanel({ view, selection, tagsOf, style, render, sourceId, 
     const t0 = performance.now();
     const m = meshes();
     if (!m.length) return setStatus(scope === "selection" ? "Select a road first." : "No roads in view: zoom in until they load.");
-    const polys = outputPolys(m, tagsOf, style, render);
+    const polys = outputPolys(m, tagsOf, style, render, scope === "view" ? junctions?.() ?? [] : []);
     const name = `lanework-${scope}-${stamp}`;
     let bytes = 0;
     if (fmt === "geojson") {

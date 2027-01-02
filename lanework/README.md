@@ -50,10 +50,15 @@ const source = geoParquetSource({
 Optional props: `mapStyles` (basemaps for the View panel, `{ id, label, url }[]`), `osm` (uploads: `{ api, clientId,
 redirectUri, label }`; serve `oauth-callback.html` at `redirectUri` and register an OAuth 2 app on that OSM server,
 ARCHITECTURE.md *Sending edits to OSM*), `liveApi` (where Details reads a way's current version), `streetStyle` (the
-style to start from, e.g. a city's; `parseStreetStyle` reads a file).
+style to start from, e.g. a city's; `parseStreetStyle` reads a file), `assistant` (the chat that fixes an area:
+`{ transport }`, your model access as one request per step; your server adds `SYSTEM_RULES` and `TOOL_DEFS` from
+`lanework/llm` and forwards the conversation to a model, ARCHITECTURE.md *The assistant*; without it there is no chat),
+`projects` (saved, shareable work: your `ProjectStore`, the open project, `canSave`, `onOpen`, `onCreated`;
+ARCHITECTURE.md *Projects*; without it drafts stay in the browser).
 
 Any data source fits: implement `DataSource.loadTile(x, y, signal)` returning `{ ways, nodes? }` (ways `{ id, tags,
-coords }`, tagged nodes `{ id, tags, coord }`) for a web-mercator tile (`src/data/source.ts`). The core (`lanework/core`: lane model, heights, edits, exports) has no
+coords }`, tagged nodes `{ id, tags, coord }`) for a web-mercator tile (`src/data/source.ts`); an optional
+`scan(signal)` (every way a tag check could flag, `{ id, tags, at }`) turns on the Issues panel's *Whole area*. The core (`lanework/core`: lane model, heights, edits, exports) has no
 dependencies and runs in Node and in workers.
 
 Peer dependencies: React 18+, react-map-gl 8 with MapLibre GL, deck.gl 9.
@@ -62,13 +67,17 @@ Peer dependencies: React 18+, react-map-gl 8 with MapLibre GL, deck.gl 9.
 
 | Key | |
 | --- | --- |
-| Click / Shift-click | select a road / add to the selection |
+| Click / Shift-click | select a road / add to the selection; click where roads meet for the junction |
+| `V` `H` | the Select tool, the Height tool (drag a road up or down) |
+| Delete | remove the selected height pin |
 | Right-drag, Ctrl-drag | orbit and tilt |
 | `]` `[` | add / remove a forward lane (`}` `{` backward) |
 | PageUp / PageDown | raise / lower one layer |
 | `B` `T` `O` | bridge, tunnel, cycle oneway |
+| `N`, Shift+`N` | go to the next / previous problem Lanework found |
 | `F` | frame the selection |
 | Ctrl+Z, Ctrl+Shift+Z | undo, redo |
+| `/` | search for a street |
 | Esc, `?` | clear the selection, list the keys |
 
 ## Develop

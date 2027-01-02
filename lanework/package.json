@@ -15,6 +15,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./core": "./src/core/index.ts",
+    "./llm": "./src/llm/index.ts",
     "./lanework.css": "./src/ui/lanework.css"
   },
   "scripts": {
