@@ -174,6 +174,7 @@ const railways = JSON.parse(network.toRailwaysGeojson(railOpts));
 - [`osm2streets-js`](osm2streets-js) & [`osm2lanes-js`](osm2lanes-js): WebAssembly bindings via `wasm-bindgen`
 - [`osm2streets-py`](osm2streets-py) & [`osm2streets-java`](osm2streets-java): Python (`PyO3`) and Java (`JNI`) bindings
 - [`web`](web): Svelte + MapLibre GL JS **StreetExplorer** and **Lane Editor** web applications
+- [`lanework`](lanework): **Lanework**, a 3D React editor for the lanes, widths and heights of OSM roads (MapLibre + deck.gl), with export to JOSM / osmChange and upload to OSM
 - [`tests`](tests): 32 golden OSM regression scenarios + [`eval_railways.rs`](tests/examples/eval_railways.rs) benchmark harness
 
 ---

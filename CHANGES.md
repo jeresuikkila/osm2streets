@@ -2,6 +2,9 @@
 
 ## Unreleased (jeresuikkila/osm2streets fork)
 
+### Lanework
+- Add [`lanework`](lanework), a 3D editor for the lanes, widths and heights of OpenStreetMap roads (a self-contained TypeScript / React package, moved here from the sisumaps repository)
+
 ### Stability, Determinism & Core API
 - Rust edition 2024 (minimum Rust 1.85) for every crate except `osm2streets-py` (kept on 2021 for `pyo3` 0.17 macro compatibility)
 - Declare `license = "Apache-2.0"` across all workspace crates and add `NOTICE`
