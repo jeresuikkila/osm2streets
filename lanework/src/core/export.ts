@@ -1,5 +1,6 @@
 // The change set out of Lanework: JOSM remote control, osmChange XML, a JSON patch. Pure (the OSM API fetch is
 // handed in).
+import type { HeightPin } from "./elevation";
 import type { WayChange } from "./history";
 import type { Tags } from "./types";
 
@@ -15,14 +16,22 @@ export function josmUrl(change: WayChange, port = 8111): string {
 
 export interface JsonPatch {
   format: "lanework-patch";
-  version: 1;
+  /** 2 adds `heights`; a version 1 reader that ignores unknown keys still gets the tags */
+  version: 1 | 2;
   source: string;
   created: string;
   ways: { id: number; set: Tags; remove: string[] }[];
+  /**
+   * Height pins: "the road network is at z metres above the street level at this point of this way". Not OSM data
+   * (OSM has no tag for a profile): for pipelines that build streets, which hold these points and ramp between them.
+   */
+  heights?: { way: number; lon: number; lat: number; z: number }[];
 }
 
-export function jsonPatch(changes: WayChange[], source: string, now = new Date()): JsonPatch {
-  return { format: "lanework-patch", version: 1, source, created: now.toISOString(), ways: changes.map((c) => ({ id: c.id, set: c.set, remove: c.remove })) };
+export function jsonPatch(changes: WayChange[], source: string, now = new Date(), pins: HeightPin[] = []): JsonPatch {
+  const patch: JsonPatch = { format: "lanework-patch", version: pins.length ? 2 : 1, source, created: now.toISOString(), ways: changes.map((c) => ({ id: c.id, set: c.set, remove: c.remove })) };
+  if (pins.length) patch.heights = pins.map((p) => ({ way: p.way, lon: p.lon, lat: p.lat, z: p.z }));
+  return patch;
 }
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");

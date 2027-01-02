@@ -1,7 +1,9 @@
 // The change set: every edited way with its tag diff and problems, and the exports.
 import { useEffect, useState } from "react";
 import { fetchOsmWays, josmUrl, jsonPatch, osmChange } from "../core/export";
-import type { WayChange } from "../core/history";
+import type { HeightPin } from "../core/elevation";
+import type { SentChangeset, WayChange } from "../core/history";
+import { ago } from "../core/project";
 import { defaultComment, uploadChanges, UploadError } from "../core/upload";
 import { validate } from "../core/validate";
 import { download } from "./download";
@@ -152,14 +154,40 @@ function UploadSection({ changes, osm, errors, onUploaded }: { changes: WayChang
   );
 }
 
-export function ChangesPanel({ changes, sourceId, onSelect, onRevert, onDiscard, osm, onUploaded }: {
+/** The uploads made from this draft, newest first, each with its changeset on the OSM website. */
+function SentSection({ sent, osm }: { sent: SentChangeset[]; osm?: OsmConfig }) {
+  const web = osm ? webOf(osm) : "https://www.openstreetmap.org";
+  const roads = sent.reduce((n, c) => n + c.ways.length, 0);
+  return (
+    <details className="lw-sent">
+      <summary>
+        Sent to OSM: {sent.length} {sent.length === 1 ? "changeset" : "changesets"}, {roads} {roads === 1 ? "road" : "roads"}
+      </summary>
+      <p className="lw-muted">Kept with the work so the streets build still draws them until its OSM data has them.</p>
+      <ul>
+        {[...sent].reverse().map((c) => (
+          <li key={c.changeset}>
+            <a href={`${web}/changeset/${c.changeset}`} target="_blank" rel="noreferrer">Changeset {c.changeset}</a>
+            <span className="lw-muted"> · {c.ways.length} {c.ways.length === 1 ? "road" : "roads"} · {ago(c.at)}</span>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+export function ChangesPanel({ changes, sourceId, onSelect, onRevert, onDiscard, osm, onUploaded, pins = [], sent = [] }: {
   changes: WayChange[];
+  /** height pins: not OSM data, they go out in the JSON patch */
+  pins?: HeightPin[];
   sourceId: string;
   onSelect: (id: number) => void;
   onRevert: (id: number) => void;
   onDiscard: () => void;
   osm?: OsmConfig;
   onUploaded: (ids: number[], changeset: number) => void;
+  /** uploads made from this draft */
+  sent?: SentChangeset[];
 }) {
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -204,6 +232,7 @@ export function ChangesPanel({ changes, sourceId, onSelect, onRevert, onDiscard,
       <div className="lw-changes-head">
         <strong>{changes.length} changed way{changes.length === 1 ? "" : "s"}</strong>
         {errors > 0 && <span className="lw-err">{errors} with errors</span>}
+        {pins.length > 0 && <span className="lw-muted">{pins.length} height pin{pins.length === 1 ? "" : "s"}</span>}
       </div>
       <ul>
         {changes.map((c) => (
@@ -231,15 +260,20 @@ export function ChangesPanel({ changes, sourceId, onSelect, onRevert, onDiscard,
           </li>
         ))}
       </ul>
-      {changes.length > 0 && (
+      {pins.length > 0 && (
+        <p className="lw-muted">
+          Height pins are Lanework's own (OSM has no tag for a road's profile): they are in the JSON patch, for the streets pipeline, and never uploaded to OSM.
+        </p>
+      )}
+      {changes.length + pins.length > 0 && (
         <div className="lw-export">
-          <button disabled={busy} onClick={toJosm} title="JOSM remote control on 127.0.0.1:8111: loads each way and sets the tags">
+          <button disabled={busy || !changes.length} onClick={toJosm} title="JOSM remote control on 127.0.0.1:8111: loads each way and sets the tags">
             Open in JOSM
           </button>
-          <button disabled={busy} onClick={toOsc} title="osmChange with the current versions from the OSM API">
+          <button disabled={busy || !changes.length} onClick={toOsc} title="osmChange with the current versions from the OSM API">
             Download .osc
           </button>
-          <button disabled={busy} onClick={() => download(`lanework-${stamp}.json`, JSON.stringify(jsonPatch(changes, sourceId), null, 2), "application/json")}>
+          <button disabled={busy} onClick={() => download(`lanework-${stamp}.json`, JSON.stringify(jsonPatch(changes, sourceId, new Date(), pins), null, 2), "application/json")} title="tag changes and height pins, for pipelines">
             JSON patch
           </button>
           <button className="lw-danger" disabled={busy} onClick={() => confirm("Discard every change?") && onDiscard()}>
@@ -249,6 +283,7 @@ export function ChangesPanel({ changes, sourceId, onSelect, onRevert, onDiscard,
       )}
       {status && <div className="lw-status">{status}</div>}
       {<UploadSection changes={changes} osm={osm} errors={errors} onUploaded={onUploaded} />}
+      {sent.length > 0 && <SentSection sent={sent} osm={osm} />}
     </div>
   );
 }

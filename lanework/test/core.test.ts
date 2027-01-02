@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { test } from "node:test";
 import {
-  EditSession, Junctions, addLane, buildMesh, cycleOneway, deckHeight, diffTags, josmUrl, laneCounts, lanesOf, osmChange,
-  removeLane, setBusLane, setCycleway, setParking, setSidewalk, setTurn, shiftLayer, toggleBridge, validate, vertexHeights,
+  EditSession, addLane, buildMesh, cycleOneway, deckHeight, diffTags, josmUrl, laneCounts, lanesOf, osmChange,
+  removeLane, setBusLane, setCycleway, setParking, setSidewalk, setTurn, shiftLayer, toggleBridge, validate,
   withTags, type RawWay, type Tags,
 } from "../src/core/index";
 import { rowToWay, tileSql } from "../src/data/geoparquet";
@@ -127,27 +127,12 @@ test("validation", () => {
   assert.deepEqual(validate({ highway: "primary", oneway: "yes", lanes: "2", "turn:lanes": "left|through;right" }), []);
 });
 
-test("heights: a deck ramps down to the street-level roads it meets", () => {
-  // a 400 m bridge along x, meeting ground roads at both ends
+test("mesh: a raised way has a slab, piers and a shadow; lanes and paint as before", () => {
   const lon = (m: number) => -73.98 + m / (111_320 * Math.cos((40.75 * Math.PI) / 180));
   const bridge: RawWay = { id: 1, tags: { highway: "primary", bridge: "yes", layer: "1" }, coords: [0, 50, 100, 200, 300, 350, 400].map((m) => [lon(m), 40.75]) };
-  const west: RawWay = { id: 2, tags: { highway: "primary" }, coords: [[lon(-100), 40.75], bridge.coords[0]] };
-  const east: RawWay = { id: 3, tags: { highway: "primary" }, coords: [bridge.coords[6], [lon(500), 40.75]] };
-  const j = new Junctions();
-  const all = new Map([bridge, west, east].map((w) => [w.id, w]));
-  for (const w of all.values()) j.add(w);
-  const h = vertexHeights(bridge, bridge.tags, j, (id) => all.get(id)?.tags);
-  assert.equal(h[0], 0);
-  assert.ok(Math.abs(h[1] - 2.5) < 0.05);
-  assert.equal(h[3], 6.5);
-  assert.equal(h[6], 0);
-  // a footway does not ground a road deck
-  const foot: RawWay = { id: 4, tags: { highway: "footway" }, coords: [bridge.coords[3], [lon(200), 40.751]] };
-  all.set(4, foot);
-  j.add(foot);
-  assert.equal(vertexHeights(bridge, bridge.tags, j, (id) => all.get(id)?.tags)[3], 6.5);
-  const mesh = buildMesh(bridge, lanesOf(bridge.tags)!, h)!;
-  assert.ok(mesh.raised && mesh.deck && mesh.stems.length > 0);
+  const mesh = buildMesh(bridge, lanesOf(bridge.tags)!, [0, 2.5, 5, 6.5, 5, 2.5, 0])!;
+  assert.ok(mesh.raised && mesh.decks.length === 1 && mesh.piers.length > 3 && mesh.shadows.length === 1);
+  assert.equal(mesh.walls.length, 0);
   assert.equal(mesh.polys.length, 2);
   assert.equal(mesh.lines[0].kind, "centre");
 });
@@ -212,15 +197,12 @@ const FIXTURE = new URL("./fixtures/midtown-tile.json", import.meta.url);
 test("a real tile builds fast", { skip: !existsSync(FIXTURE) }, () => {
   const rows = JSON.parse(readFileSync(FIXTURE, "utf8")) as { id: number; tags: Tags; wkb: string }[];
   const ways = rows.map((r) => ({ id: r.id, tags: r.tags, coords: wkbLine(Uint8Array.from(Buffer.from(r.wkb, "hex")))! })).filter((w) => w.coords);
-  const j = new Junctions();
-  const byId = new Map(ways.map((w) => [w.id, w]));
-  for (const w of ways) j.add(w);
   const t0 = performance.now();
   let polys = 0;
   for (const w of ways) {
     const lanes = lanesOf(w.tags);
     if (!lanes) continue;
-    const m = buildMesh(w, lanes, vertexHeights(w, w.tags, j, (id) => byId.get(id)?.tags));
+    const m = buildMesh(w, lanes, w.coords.map(() => 0));
     polys += m?.polys.length ?? 0;
   }
   const ms = performance.now() - t0;

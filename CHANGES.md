@@ -4,6 +4,7 @@
 
 ### Lanework
 - Add [`lanework`](lanework), a 3D editor for the lanes, widths and heights of OpenStreetMap roads (a self-contained TypeScript / React package, moved here from the sisumaps repository)
+- Lanework: continuous road height profiles with a Height tool, junction surfaces, a panel of likely tagging problems (in view or over the whole area) with fixes, street search, saved projects (the host stores them), uploads kept in the project, an optional assistant (the host supplies the model), and a new layout that works on a phone
 
 ### Stability, Determinism & Core API
 - Rust edition 2024 (minimum Rust 1.85) for every crate except `osm2streets-py` (kept on 2021 for `pyo3` 0.17 macro compatibility)

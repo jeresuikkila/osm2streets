@@ -2,7 +2,7 @@
 // the city map loads it with ?streets=<URL>), a GLB of lanes, paint, decks and piers, and an SVG plan. Pure: strings
 // and bytes, no DOM.
 import { Frame, type P3 } from "./geometry";
-import type { LanePoly, LineKind, PaintLine, WayMesh } from "./mesh";
+import { DECK_THICKNESS, type JunctionMesh, type LanePoly, type LineKind, type PaintLine, type WayMesh } from "./mesh";
 import { hexToRgb, paintOf, type RenderStyle, type StreetKind, type StreetStyle } from "./streets-style";
 import type { LaneUse, Tags } from "./types";
 
@@ -13,7 +13,6 @@ export const KIND_OF_USE: Record<LaneUse, StreetKind> = {
 };
 export const KIND_OF_LINE: Record<LineKind, StreetKind> = { lane: "white", centre: "yellow", edge: "white" };
 const LINE_WIDTH: Record<LineKind, number> = { lane: 0.15, centre: 0.25, edge: 0.15 };
-const PIER_M = 0.9;
 const LIFT = 0.02;
 
 /** One output polygon: the same thing every format writes. */
@@ -63,19 +62,10 @@ function lineRing(path: P3[], w: number): P3[] {
   return [...left, ...right.reverse()];
 }
 
-function squareAt(p: P3, size: number, top: number): P3[] {
-  const f = new Frame(p[0], p[1]);
-  const h = size / 2;
-  return ([[-h, -h], [h, -h], [h, h], [-h, h]] as const).map(([x, y]) => {
-    const c = f.toLonLat(x, y);
-    return [c[0], c[1], top] as P3;
-  });
-}
-
 const minZ = (r: P3[]) => r.reduce((m, p) => Math.min(m, p[2]), Infinity);
 
 /** Every polygon of these meshes, in draw order (structures, surfaces, paint), hidden kinds left out. */
-export function outputPolys(meshes: Iterable<WayMesh>, tagsOf: (way: number) => Tags | undefined, style?: StreetStyle, render: RenderStyle = "default"): OutPoly[] {
+export function outputPolys(meshes: Iterable<WayMesh>, tagsOf: (way: number) => Tags | undefined, style?: StreetStyle, render: RenderStyle = "default", junctions: Iterable<JunctionMesh> = []): OutPoly[] {
   const shown = (k: StreetKind) => !style || paintOf(style, k, render).visible;
   const piers: OutPoly[] = [];
   const decks: OutPoly[] = [];
@@ -90,12 +80,14 @@ export function outputPolys(meshes: Iterable<WayMesh>, tagsOf: (way: number) => 
       const ring = lineRing(l.path, LINE_WIDTH[l.kind]);
       if (ring.length && shown(k)) paint.push({ kind: k, way: m.way, hw, ring, z: LIFT, level: minZ(ring) });
     }
-    if (m.deck && shown("deck")) decks.push({ kind: "deck", way: m.way, hw, ring: m.deck.ring, z: 0, t: m.deck.thickness, level: minZ(m.deck.ring) });
-    if (shown("pier"))
-      for (const s of m.stems) {
-        const top = s.to[2];
-        piers.push({ kind: "pier", way: m.way, hw, ring: squareAt(s.to, PIER_M, top), z: 0, t: top - s.from[2], level: s.from[2] });
-      }
+    if (shown("white")) for (const a of m.arrows) paint.push({ kind: "white", way: m.way, hw, ring: a.ring, z: LIFT, level: minZ(a.ring) });
+    if (shown("deck")) for (const d of m.decks) decks.push({ kind: "deck", way: m.way, hw, ring: d.ring, z: 0, t: d.thickness, level: minZ(d.ring) });
+    if (shown("pier")) for (const p of m.piers) piers.push({ kind: "pier", way: m.way, hw, ring: p.ring.map(([x, y]) => [x, y, p.height] as P3), z: 0, t: p.height, level: 0 });
+  }
+  for (const j of junctions) {
+    if (!shown("junction")) break;
+    surfaces.unshift({ kind: "junction", way: j.ways[0], ring: j.ring, z: 0, level: minZ(j.ring) });
+    if (j.raised && j.structure && shown("deck")) decks.push({ kind: "deck", way: j.ways[0], ring: j.ring, z: 0, t: DECK_THICKNESS, level: minZ(j.ring) });
   }
   return [...piers, ...decks, ...surfaces, ...paint];
 }

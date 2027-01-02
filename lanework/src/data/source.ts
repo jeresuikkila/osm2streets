@@ -1,4 +1,5 @@
 // The data-source interface: anything that can hand over the OSM ways (and tagged nodes) of a web-mercator tile.
+import type { ScannedWay } from "../core/issues";
 import type { RawNode, RawWay } from "../core/types";
 
 /** What a tile holds: its ways, and the tagged nodes on or near them (optional). */
@@ -15,6 +16,11 @@ export interface DataSource {
   /** zoom level of the tiles this source answers */
   tileZoom: number;
   loadTile(x: number, y: number, signal: AbortSignal): Promise<TileData>;
+  /**
+   * Optional: every way of the whole source a check from tags alone could flag (lane tags, bridges, tunnels, layers,
+   * major roads), with a point on it, for the Issues panel's *Whole area*. Left out: only loaded roads are checked.
+   */
+  scan?(signal: AbortSignal): Promise<ScannedWay[]>;
 }
 
 /** [west, south, east, north] of a web-mercator tile. */

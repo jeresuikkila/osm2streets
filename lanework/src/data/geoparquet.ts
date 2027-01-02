@@ -1,6 +1,7 @@
 // The GeoParquet OSM extracts as a data source: one SQL query per tile on a `roads.parquet` (GeoParquet 1.1 with a
 // `bbox` covering column, Hilbert-sorted, so DuckDB reads only the row groups a tile touches by HTTP range request).
 // The host runs the SQL (DuckDB-WASM in a browser, DuckDB in Node): the source takes a `query` function.
+import type { ScannedWay } from "../core/issues";
 import type { RawNode, RawWay } from "../core/types";
 import { tileBounds, type DataSource, type TileData } from "./source";
 import { wkbLine, wkbPoint } from "./wkb";
@@ -25,6 +26,33 @@ export function tileSql(url: string, bounds: [number, number, number, number]): 
 FROM read_parquet(${quote(url)})
 WHERE bbox.xmax >= ${w} AND bbox.xmin <= ${e} AND bbox.ymax >= ${s} AND bbox.ymin <= ${n}
   AND osm_type IN ('way', 'node') AND highway IS NOT NULL`;
+}
+
+/** How many ways a whole-extract scan returns at most (a metro area has far fewer that a tag check can flag). */
+export const SCAN_LIMIT = 250_000;
+
+/**
+ * The ways of the whole file a check from tags alone could flag: any lane or layer tag, bridges and tunnels, and the
+ * major roads (whose lane count may be assumed). No geometry: the bbox centre is the point to go to. Plain list
+ * functions only, so any DuckDB since 0.10 runs it.
+ */
+export function scanSql(url: string): string {
+  return `SELECT osm_id AS id, map_keys(tags) AS k, map_values(tags) AS v,
+  (bbox.xmin + bbox.xmax) / 2 AS x, (bbox.ymin + bbox.ymax) / 2 AS y
+FROM read_parquet(${quote(url)})
+WHERE osm_type = 'way' AND highway IS NOT NULL AND (
+  highway IN ('motorway', 'trunk', 'primary', 'secondary', 'motorway_link', 'trunk_link', 'primary_link')
+  OR array_to_string(map_keys(tags), ',') LIKE '%lanes%'
+  OR list_contains(map_keys(tags), 'layer') OR list_contains(map_keys(tags), 'bridge') OR list_contains(map_keys(tags), 'tunnel'))
+LIMIT ${SCAN_LIMIT}`;
+}
+
+export function rowToScanned(row: Record<string, unknown>): ScannedWay | null {
+  if (row.x == null || row.y == null) return null;
+  const x = Number(row.x);
+  const y = Number(row.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { id: Number(row.id), tags: tagsOf(row), at: [x, y] };
 }
 
 /** Arrow vectors (DuckDB-WASM) and plain arrays alike. */
@@ -77,6 +105,15 @@ export function geoParquetSource(opts: GeoParquetOptions): DataSource {
           const w = rowToWay(r);
           if (w) out.ways.push(w);
         }
+      }
+      return out;
+    },
+    async scan(signal) {
+      const rows = await opts.query(scanSql(opts.url), signal);
+      const out: ScannedWay[] = [];
+      for (const r of rows) {
+        const w = rowToScanned(r);
+        if (w) out.push(w);
       }
       return out;
     },
