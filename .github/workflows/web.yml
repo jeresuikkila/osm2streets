@@ -25,6 +25,26 @@ jobs:
       - name: Run unit & golden geometry tests
         run: cargo test --release -p osm2lanes -p osm2streets -p tests
 
+  lanework:
+    name: Lanework tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lanework
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: lanework/package-lock.json
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
   web:
     name: Build & deploy StreetExplorer
     runs-on: ubuntu-latest

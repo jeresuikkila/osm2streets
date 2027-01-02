@@ -1,0 +1,25 @@
+<!doctype html>
+<!-- Lanework's OAuth 2 redirect page: serve it on the host's origin and register its URL with the OSM app. It hands
+     the answer (code, state or error) back to the editor window and closes. Apache-2.0. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Signing in to OpenStreetMap</title>
+    <style>
+      body { font: 15px/1.4 system-ui, sans-serif; margin: 3rem auto; max-width: 28rem; padding: 0 1rem; color: #1d2127; background: #fff; }
+      @media (prefers-color-scheme: dark) { body { color: #e8eaed; background: #181b20; } }
+    </style>
+  </head>
+  <body>
+    <p id="msg">Signing in…</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage({ type: "lanework-oauth", search: location.search }, location.origin);
+        window.close();
+      } else {
+        document.getElementById("msg").textContent = "Signed in. You can close this window and go back to the editor.";
+      }
+    </script>
+  </body>
+</html>

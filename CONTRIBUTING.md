@@ -29,4 +29,15 @@ npm run wasm
 npm run dev
 ```
 
+## Working on Lanework
+
+```bash
+cd lanework
+npm ci
+npm test
+npm run typecheck
+```
+
+It needs no Rust or WASM build; see [`lanework/README.md`](lanework/README.md).
+
 See the [`tests`](tests/) crate for representative OSM test scenarios and [`web/README.md`](web/README.md) for details on the web app.
